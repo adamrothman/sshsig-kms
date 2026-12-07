@@ -5,7 +5,8 @@ Status: built, 2026-10-04; not yet released.
 `sshsig-kms` signs git commits and tags with an SSH key held in AWS KMS.
 git runs it as `gpg.ssh.program`, in place of `ssh-keygen`. The private
 key never leaves KMS, and nothing about it runs as a server: no
-`ssh-agent`, no socket, just one KMS call per signature.
+`ssh-agent`, no socket, just one KMS call per signature, or two for a
+composite key.
 
 ## Why
 
@@ -82,6 +83,8 @@ its own commands and pointing to the README.
   SSH public key line (`ssh-ed25519 AAAA…`). It checks the key is
   `SIGN_VERIFY` with a supported key spec, and is what you register on
   GitHub and point `user.signingkey` at. It needs `kms:GetPublicKey`.
+  With two ARNs, an ML-DSA key's and then a classical key's, it prints
+  their [composite](#composite-ml-dsa-keys) public key.
 - `sshsig-kms version` prints the version it was built as.
 
 ## Configuration
@@ -107,6 +110,8 @@ runs):
 
 - `sshsig-kms.key` (required): the KMS key's ARN, or an alias ARN. The
   region comes from the ARN, so there's no region setting.
+- `sshsig-kms.classicalKey` (for a composite key only): the ARN of the
+  key's classical half, `sshsig-kms.key` being its ML-DSA half.
 - `sshsig-kms.profile` (optional): an AWS profile for `sshsig-kms`
   alone. Without it, credentials come from the AWS SDK's default chain
   (environment, shared config and SSO, IMDS). `AWS_PROFILE` would also
@@ -128,7 +133,8 @@ can use `credential_process = /bin/cat <file>`, with the file in the
 2. Read the public key from `<keyfile>` (the first line, in
    `authorized_keys` format; the comment is ignored). It must be one of
    the supported types.
-3. Read `sshsig-kms.key` and `sshsig-kms.profile`.
+3. Read `sshsig-kms.key` and `sshsig-kms.profile`, and for a composite
+   key `sshsig-kms.classicalKey`.
 4. Build the data to sign, as OpenSSH does ([PROTOCOL.sshsig](https://github.com/openssh/openssh-portable/blob/V_10_0_P1/PROTOCOL.sshsig)):
 
        "SSHSIG" ‖ string(namespace) ‖ string("") ‖ string("sha512") ‖ string(SHA-512(file))
@@ -136,7 +142,9 @@ can use `credential_process = /bin/cat <file>`, with the file in the
    SHA-512 is `ssh-keygen`'s default. For the namespace `git` this is 95
    bytes, well within KMS's 4,096-byte limit for raw messages.
 5. Ask KMS to sign it (`Sign`, `MessageType: RAW`), with the algorithm
-   the key type calls for (table below).
+   the key type calls for (table below). A
+   [composite key](#composite-ml-dsa-keys) takes two calls, one to each
+   of its KMS keys.
 6. Encode KMS's output as an SSH signature.
 7. Verify that signature against the public key from `<keyfile>`. If it
    doesn't verify, fail: the ARN names a different key, or KMS returned
@@ -173,11 +181,11 @@ guidance of that month to move off 256-bit curves.
   `Sign` makes of a raw message, so each signature is still one KMS call.
   **Nothing but Go verifies these yet.** OpenSSH took another route: its
   ML-DSA key types are composites, each an ML-DSA key and a classical one
-  signing together (`ssh-mldsa44-ed25519` in 10.6, `ssh-mldsa87-p384` in
-  development; draft-ietf-sshm-composite-sigs). So for an ML-DSA key
-  `ssh-keygen` can't do git's verification, and GitHub, which as of
+  signing together, which `sshsig-kms` signs with too: see
+  [Composite ML-DSA keys](#composite-ml-dsa-keys). So for a plain ML-DSA
+  key `ssh-keygen` can't do git's verification, and GitHub, which as of
   December 2026 accepts no ML-DSA key of either kind, shows the commits
-  as Unverified. See [Composite ML-DSA keys](#composite-ml-dsa-keys).
+  as Unverified.
 
 A signature whose length depends on the key (RSA, ML-DSA) is passed on
 as KMS returns it: one of the wrong length is a signature by a key of
@@ -208,6 +216,7 @@ Every failure exits with status 1 and one line on stderr, beginning
 - `sshsig-kms: no KMS key configured: set sshsig-kms.key in git config`
 - `sshsig-kms: key type sk-ssh-ed25519@openssh.com is not supported (ecdsa-sha2-nistp256, …, ssh-rsa)`
 - `sshsig-kms: KMS key arn:aws:kms:…:key/… did not produce a signature for the key in user.signingkey`
+- `sshsig-kms: user.signingkey is a ssh-mldsa44-ed25519 key, which two KMS keys sign for: set sshsig-kms.classicalKey to its ssh-ed25519 key, and sshsig-kms.key to its ML-DSA key`
 - AWS's own errors (expired credentials, access denied, a disabled key),
   passed through after the prefix.
 
@@ -249,17 +258,25 @@ The README walks through this; in outline:
   for every key spec but ML-DSA's must pass `ssh-keygen -Y verify`,
   including P-256 signatures whose `r` or `s` has leading zero bytes or
   its high bit set, which the mpint encoding must handle.
-- **ML-DSA against Go.** OpenSSH can't check these, so the tests decode
-  the signature field by field themselves and verify it with
+- **Plain ML-DSA against Go.** OpenSSH can't check these, so the tests
+  decode the signature field by field themselves and verify it with
   `crypto/mldsa`. That shares Go's reading of the draft with the code
   under test; there's no second implementation to check against.
+- **Composites against OpenSSH's own signatures.** Few installed
+  OpenSSHs have the composite key types yet, and CI's don't. So
+  `testdata/openssh` holds the public keys and signatures of OpenSSH's
+  own SSHSIG tests, for both types, and the composite key's `Verify`
+  must accept them and refuse them with either half changed. That
+  `Verify` then checks the signatures made here. Where the `ssh-keygen`
+  on `PATH` does have a composite type, the tests use it instead.
 - **KMS behind an interface.** Tests feed it what KMS returns (DER for
   ECDSA, the signature's bytes otherwise) and malformed variants, and
   check that a signature from a different key, or a key of a different
   size, is refused.
 - **End to end with git.** A temporary repository, a real `git commit
   -S`, then `git verify-commit` and `git log --show-signature`; for
-  ML-DSA, the signature is read out of the commit and verified as above. The
+  ML-DSA and composite keys, the signature is read out of the commit and
+  verified as above. The
   binary under test signs with a local key, a substitution compiled in
   only under a test build tag (`fakekms`), so no released binary can be
   pointed at a local key.
@@ -343,39 +360,85 @@ Found while designing, for whoever builds it:
 
 ## Composite ML-DSA keys
 
-Not built; a decision for later. OpenSSH's ML-DSA key types are the
-composites of draft-ietf-sshm-composite-sigs (over
-draft-ietf-lamps-pq-composite-sigs): the public key is an ML-DSA key and
-a classical key side by side, and the signature is one by each over
+OpenSSH's ML-DSA key types are the composites of
+draft-ietf-sshm-composite-sigs-01 (over
+draft-ietf-lamps-pq-composite-sigs-18): an ML-DSA key and a classical
+key that sign together, so a signature holds while either algorithm
+does. `ssh-mldsa44-ed25519` has been in OpenSSH, and on by default,
+since 10.6; `ssh-mldsa87-p384` reached its development branch on
+2026-12-05 and is in no release yet. `sshsig-kms` signs with both, read
+from OpenSSH's source (`ssh-mldsa-eddsa.c`, `ssh-mldsa-ecdsa.c`).
 
-    "CompositeAlgorithmSignatures2025" ‖ label ‖ byte(0) ‖ SHA-512(message)
+| | `ssh-mldsa44-ed25519` | `ssh-mldsa87-p384` |
+|---|---|---|
+| Label | `COMPSIG-MLDSA44-Ed25519-SHA512` | `COMPSIG-MLDSA87-ECDSA-P384-SHA512` |
+| KMS keys | `ML_DSA_44`, `ECC_NIST_EDWARDS25519` | `ML_DSA_87`, `ECC_NIST_P384` |
+| Public key | `string(type) ‖ string(ML-DSA key ‖ 32-byte Ed25519 key)` | `string(type) ‖ string(ML-DSA key ‖ string(P-384 point))` |
+| Signature | `string(type) ‖ string(ML-DSA signature ‖ 64-byte Ed25519 signature)` | `string(type) ‖ string(ML-DSA signature ‖ mpint(r) ‖ mpint(s))` |
 
-with the ML-DSA one using the label as its context. OpenSSH 10.6 has
-`ssh-mldsa44-ed25519`, on by default; `ssh-mldsa87-p384` reached its
-development branch on 2026-12-05.
+Both keys sign
 
-KMS could sign these, as two keys and two `Sign` calls per signature.
-The ML-DSA half needs a context, which `Sign` doesn't take, but it does
-take the 64-byte μ (`MessageType: EXTERNAL_MU`), which can be computed
-here from the public key, the context and the message. The costs: a
-second key ARN in git config, a public key type `x/crypto/ssh` doesn't
-have, and tests that need OpenSSH 10.6 or later. What it would buy today
-is `git verify-commit` with a recent OpenSSH; GitHub accepts neither
-kind of ML-DSA key yet. Worth building once GitHub accepts a composite
-key, or sooner for local verification alone.
+    M' = "CompositeAlgorithmSignatures2025" ‖ label ‖ byte(0) ‖ SHA-512(data)
+
+where `data` is step 4's, and the zero byte is the length of an
+application context that SSH leaves empty.
+
+- **The classical key** signs M' as it would sign anything: `Sign` with
+  `MessageType: RAW` and the key type's own algorithm, giving the same
+  bytes as that key type's SSH signature blob.
+- **The ML-DSA key** signs M' with the label as its context. `Sign` has
+  no parameter for a context, but it does take the 64-byte message
+  representative μ of FIPS 204 (`MessageType: EXTERNAL_MU`), which
+  carries one. So `sshsig-kms` computes
+
+      μ = SHAKE256(SHAKE256(ML-DSA public key, 64) ‖ byte(0) ‖ byte(len(label)) ‖ label ‖ M', 64)
+
+  from the ML-DSA key in `user.signingkey`, and KMS signs that.
+
+The two `Sign` calls go out at once, so a composite signature takes no
+longer than any other. Each half is verified against its half of
+`user.signingkey` (step 7), and a failure names the KMS key at fault.
+
+In git config, `sshsig-kms.key` is the ML-DSA key and
+`sshsig-kms.classicalKey` the classical one. Two settings, rather than
+two values of one: git's `--get` gives a setting's last value, which is
+what lets a repository override global config, and that wouldn't hold
+for a pair. `sshsig-kms public-key <ML-DSA ARN> <classical ARN>` prints
+the composite public key. Each key has its own client, so the two can be
+in different regions, at the cost of resolving credentials twice.
+
+`x/crypto/ssh` has neither key type, so `composite.go` implements
+`ssh.PublicKey` for them: parsing, encoding and verifying.
+
+What this buys today is `git verify-commit` with OpenSSH 10.6 or later.
+As of December 2026 GitHub accepts no ML-DSA key of either kind; the
+open requests there are for `ssh-mldsa44-ed25519`.
+
+**`ssh-mldsa87-p384` may change.** Its draft is at -01 and OpenSSH
+hasn't released it; `ssh-mldsa44-ed25519` itself was renamed between
+10.4 and 10.6, which orphaned keys made with 10.4. If the format
+changes before release, signatures made now would stop verifying.
+`sshsig-kms` follows OpenSSH's development branch as of commit
+`0b7ebf7749a6`.
 
 ## Not yet run against real KMS
 
-The key specs added on 2026-12-07 have signed only with a local key
+The key specs added on 2026-12-07 have signed only with local keys
 standing in for KMS. For ECDSA and RSA, AWS documents what `Sign`
 returns. For ML-DSA it's an inference, as Ed25519's format once was:
 `Sign` has no context parameter, and its documentation describes
-`EXTERNAL_MU` as skipping "the concatenated hashing of the public key
-hash and the message", which is FIPS 204's signing of a message with an
-empty context. If KMS did otherwise, step 7 would refuse every
-signature. To check a key:
+`EXTERNAL_MU` as "the 64-byte representative μ used in ML-DSA signing as
+defined in NIST FIPS 204 Section 6.2", which skips "the concatenated
+hashing of the public key hash and the message". So a raw message should
+be signed with an empty context, as the plain ML-DSA key types need, and
+a μ computed here should be signed as it stands, as the composites need.
+If KMS did otherwise, step 7 would refuse every signature. To check a
+key:
 
-    SSHSIG_KMS_TEST_KEY=arn:aws:kms:… go test -tags integration -run TestKMS -v
+    SSHSIG_KMS_TEST_KEY=arn:aws:kms:… go test -tags integration -run '^TestKMS$' -v
+
+and for a composite, with `SSHSIG_KMS_TEST_CLASSICAL_KEY` set to its
+classical key's ARN as well.
 
 ## Answered by the first run against real KMS
 

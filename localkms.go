@@ -78,7 +78,9 @@ func connectLocal(_ context.Context, keyID, _ string) (kmsAPI, error) {
 }
 
 func (l localKMS) Sign(_ context.Context, in *kms.SignInput, _ ...func(*kms.Options)) (*kms.SignOutput, error) {
-	if in.SigningAlgorithm != l.keyType.algorithm || in.MessageType != types.MessageTypeRaw {
+	// An ML-DSA key also signs a μ, the hash it would make of a message.
+	mu := in.MessageType == types.MessageTypeExternalMu && in.SigningAlgorithm == types.SigningAlgorithmSpecMlDsaShake256
+	if in.SigningAlgorithm != l.keyType.algorithm || in.MessageType != types.MessageTypeRaw && !mu {
 		return nil, fmt.Errorf("local key signs %s messages with %s, not %s messages with %s",
 			types.MessageTypeRaw, l.keyType.algorithm, in.MessageType, in.SigningAlgorithm)
 	}
@@ -87,6 +89,9 @@ func (l localKMS) Sign(_ context.Context, in *kms.SignInput, _ ...func(*kms.Opti
 		h := hash.New()
 		h.Write(in.Message)
 		message = h.Sum(nil)
+	}
+	if mu {
+		hash = crypto.MLDSAMu
 	}
 	sig, err := l.key.Sign(rand.Reader, message, hash)
 	if err != nil {

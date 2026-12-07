@@ -130,8 +130,12 @@ func TestRunPublicKey(t *testing.T) {
 	for _, keyType := range allKeys {
 		t.Run(keyType, func(t *testing.T) {
 			key := newSSHKey(t, keyType)
+			keyIDs := []string{key}
+			if classical := classicalKey(key); classical != "" {
+				keyIDs = append(keyIDs, classical)
+			}
 			var out bytes.Buffer
-			if err := runPublicKey(key, connectLocal, time.Minute, &out); err != nil {
+			if err := runPublicKey(keyIDs, connectLocal, time.Minute, &out); err != nil {
 				t.Fatal(err)
 			}
 			pub, err := os.ReadFile(key + ".pub") // "<type> <base64>[ test]\n"
@@ -153,7 +157,7 @@ func TestRunPublicKeyUsesProfile(t *testing.T) {
 		profile = p
 		return connectLocal(ctx, keyID, p)
 	}
-	if err := runPublicKey(newSSHKey(t, "ed25519"), connect, time.Minute, io.Discard); err != nil {
+	if err := runPublicKey([]string{newSSHKey(t, "ed25519")}, connect, time.Minute, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if profile != "signing" {
@@ -162,9 +166,9 @@ func TestRunPublicKeyUsesProfile(t *testing.T) {
 }
 
 func TestRunPublicKeyArguments(t *testing.T) {
-	for _, args := range [][]string{{"public-key"}, {"public-key", "a", "b"}} {
+	for _, args := range [][]string{{"public-key"}, {"public-key", "a", "b", "c"}} {
 		err := run(args, io.Discard)
-		if err == nil || !strings.Contains(err.Error(), "public-key takes one argument") {
+		if err == nil || !strings.Contains(err.Error(), "public-key takes the KMS key's ARN") {
 			t.Errorf("run(%q): got error %v", args, err)
 		}
 	}

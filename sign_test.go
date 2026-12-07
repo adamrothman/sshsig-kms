@@ -128,12 +128,16 @@ func TestReadPublicKeyRefuses(t *testing.T) {
 }
 
 // signFixture isolates git, sets sshsig-kms.key to keyID unless it's "",
-// and writes message to a file to sign, whose path it returns.
+// and sshsig-kms.classicalKey too if keyID is a composite key, and writes
+// message to a file to sign, whose path it returns.
 func signFixture(t *testing.T, keyID string, message []byte) string {
 	t.Helper()
 	isolateGit(t)
 	if keyID != "" {
 		runGit(t, ".", "config", "--global", "sshsig-kms.key", keyID)
+	}
+	if classical := classicalKey(keyID); classical != "" {
+		runGit(t, ".", "config", "--global", "sshsig-kms.classicalKey", classical)
 	}
 	file := filepath.Join(t.TempDir(), "payload")
 	writeFile(t, file, message)
@@ -185,6 +189,7 @@ func TestRunSignUsesProfile(t *testing.T) {
 func TestRunSignFails(t *testing.T) {
 	key := newSSHKey(t, "ed25519")
 	other := newSSHKey(t, "ed25519")
+	composite := newSSHKey(t, "mldsa44-ed25519")
 	_, skKey := securityKey(t)
 	for _, tt := range []struct {
 		name    string
@@ -195,6 +200,8 @@ func TestRunSignFails(t *testing.T) {
 		{"key in git config is another key", other, key + ".pub", "KMS key " + other + " did not produce a signature for the key in user.signingkey"},
 		{"no key in git config", "", key + ".pub", "no KMS key configured: set sshsig-kms.key in git config"},
 		{"unsupported key type", key, skKey, "key type sk-ssh-ed25519@openssh.com is not supported"},
+		{"composite key with one key in git config", key, composite + ".pub", "user.signingkey is a ssh-mldsa44-ed25519 key, which two KMS keys sign for: " +
+			"set sshsig-kms.classicalKey to its ssh-ed25519 key, and sshsig-kms.key to its ML-DSA key"},
 		{"key file holds a private key", key, key, "holds no SSH public key"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

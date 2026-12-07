@@ -83,7 +83,12 @@ func readPublicKey(keyFile string) (ssh.PublicKey, error) {
 	}
 	pub, _, _, _, err := ssh.ParseAuthorizedKey(data)
 	if err != nil {
-		return nil, fmt.Errorf("%s holds no SSH public key (user.signingkey must name the public key)", keyFile)
+		// x/crypto/ssh doesn't know OpenSSH's composite key types.
+		composite, err := parseCompositeKeyLine(data)
+		if err != nil {
+			return nil, fmt.Errorf("%s holds no SSH public key (user.signingkey must name the public key)", keyFile)
+		}
+		return composite, nil
 	}
 	if _, err := lookupKeyType(pub.Type()); err != nil {
 		return nil, err
@@ -103,6 +108,34 @@ func hashFile(path string) ([]byte, error) {
 		return nil, err
 	}
 	return h.Sum(nil), nil
+}
+
+// sign signs data for pub with the KMS key keyID, or for a composite key
+// with that key and the one in sshsig-kms.classicalKey, connecting with
+// connect and the AWS profile.
+func sign(ctx context.Context, connect connectFunc, profile, keyID string, pub ssh.PublicKey, data []byte) (*ssh.Signature, error) {
+	client, err := connect(ctx, keyID, profile)
+	if err != nil {
+		return nil, err
+	}
+	composite, ok := pub.(*compositeKey)
+	if !ok {
+		return kmsSign(ctx, client, keyID, pub, data)
+	}
+	classicalID, err := gitConfig("sshsig-kms.classicalKey")
+	if err != nil {
+		return nil, err
+	}
+	if classicalID == "" {
+		return nil, fmt.Errorf("user.signingkey is a %s key, which two KMS keys sign for: "+
+			"set sshsig-kms.classicalKey to its %s key, and sshsig-kms.key to its ML-DSA key",
+			pub.Type(), composite.classical.Type())
+	}
+	classicalClient, err := connect(ctx, classicalID, profile)
+	if err != nil {
+		return nil, err
+	}
+	return kmsSignComposite(ctx, kmsKey{client, keyID}, kmsKey{classicalClient, classicalID}, composite, data)
 }
 
 // runSign carries out a -Y sign call: it signs the file with the KMS key in
@@ -136,11 +169,7 @@ func runSign(args []string, connect connectFunc, timeout time.Duration) error {
 		return err
 	}
 
-	client, err := connect(ctx, keyID, profile)
-	if err != nil {
-		return err
-	}
-	sig, err := kmsSign(ctx, client, keyID, pub, signedData(req.namespace, digest))
+	sig, err := sign(ctx, connect, profile, keyID, pub, signedData(req.namespace, digest))
 	if err != nil {
 		if ctx.Err() != nil {
 			return fmt.Errorf("no signature within %v: %w", timeout, err)

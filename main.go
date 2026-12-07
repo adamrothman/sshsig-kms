@@ -38,7 +38,7 @@ func run(args []string, stdout io.Writer) error {
 	case len(args) == 0:
 		// ssh-keygen with no arguments would start generating a key.
 		return errors.New("no command given: git runs sshsig-kms as gpg.ssh.program, " +
-			"and its own commands are public-key <arn> and version; see https://github.com/adamrothman/sshsig-kms")
+			"and its own commands are public-key <arn> [<arn>] and version; see https://github.com/adamrothman/sshsig-kms")
 	case args[0] == "version":
 		if len(args) > 1 {
 			return errors.New("version takes no arguments")
@@ -46,10 +46,11 @@ func run(args []string, stdout io.Writer) error {
 		_, err := fmt.Fprintln(stdout, buildVersion())
 		return err
 	case args[0] == "public-key":
-		if len(args) != 2 {
-			return errors.New("public-key takes one argument: the KMS key's ARN")
+		if len(args) != 2 && len(args) != 3 {
+			return errors.New("public-key takes the KMS key's ARN, or for a composite key " +
+				"its ML-DSA key's ARN and then its classical key's")
 		}
-		return runPublicKey(args[1], newKMS, timeLimit, stdout)
+		return runPublicKey(args[1:], newKMS, timeLimit, stdout)
 	case isSign(args):
 		return runSign(args, newKMS, timeLimit)
 	default:
@@ -75,10 +76,11 @@ func errorLine(err error) string {
 	return "sshsig-kms: " + strings.Join(strings.Fields(err.Error()), " ")
 }
 
-// runPublicKey prints the public half of the KMS key keyID as an SSH public
-// key line, connecting with the AWS profile in sshsig-kms.profile if it's
-// set. It gives up after timeout.
-func runPublicKey(keyID string, connect connectFunc, timeout time.Duration, stdout io.Writer) error {
+// runPublicKey prints the public half of the KMS key keyIDs as an SSH
+// public key line, or for two keys, an ML-DSA key and then a classical one,
+// their composite key. It connects with the AWS profile in
+// sshsig-kms.profile if it's set, and gives up after timeout.
+func runPublicKey(keyIDs []string, connect connectFunc, timeout time.Duration, stdout io.Writer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
@@ -86,13 +88,23 @@ func runPublicKey(keyID string, connect connectFunc, timeout time.Duration, stdo
 	if err != nil {
 		return err
 	}
-	client, err := connect(ctx, keyID, profile)
-	if err != nil {
-		return err
+	var pubs []ssh.PublicKey
+	for _, keyID := range keyIDs {
+		client, err := connect(ctx, keyID, profile)
+		if err != nil {
+			return err
+		}
+		pub, err := kmsPublicKey(ctx, client, keyID)
+		if err != nil {
+			return err
+		}
+		pubs = append(pubs, pub)
 	}
-	pub, err := kmsPublicKey(ctx, client, keyID)
-	if err != nil {
-		return err
+	pub := pubs[0]
+	if len(pubs) == 2 {
+		if pub, err = newCompositeKey(pubs[0], pubs[1]); err != nil {
+			return err
+		}
 	}
 	_, err = stdout.Write(ssh.MarshalAuthorizedKey(pub))
 	return err

@@ -39,7 +39,7 @@ func testData(namespace string, message []byte) []byte {
 }
 
 func TestKMSSign(t *testing.T) {
-	for _, keyType := range allKeys {
+	for _, keyType := range singleKeys {
 		t.Run(keyType, func(t *testing.T) {
 			client, pub := testKMS(t, newSSHKey(t, keyType))
 			message := []byte("message\n")
@@ -159,7 +159,8 @@ func TestKMSSignUnsupportedKeyType(t *testing.T) {
 	pub, _ := securityKey(t)
 	_, err := kmsSign(context.Background(), stubKMS{}, "test-key", pub, testData("git", nil))
 	want := "key type sk-ssh-ed25519@openssh.com is not supported (ecdsa-sha2-nistp256, ecdsa-sha2-nistp384, " +
-		"ecdsa-sha2-nistp521, ssh-ed25519, ssh-mldsa-44, ssh-mldsa-65, ssh-mldsa-87, ssh-rsa)"
+		"ecdsa-sha2-nistp521, ssh-ed25519, ssh-mldsa-44, ssh-mldsa-65, ssh-mldsa-87, ssh-rsa, " +
+		"ssh-mldsa44-ed25519, ssh-mldsa87-p384)"
 	if err == nil || err.Error() != want {
 		t.Errorf("got error %v, want %q", err, want)
 	}
@@ -176,7 +177,7 @@ func (s publicKeyStub) GetPublicKey(context.Context, *kms.GetPublicKeyInput, ...
 }
 
 func TestKMSPublicKey(t *testing.T) {
-	for _, keyType := range allKeys {
+	for _, keyType := range singleKeys {
 		t.Run(keyType, func(t *testing.T) {
 			client, want := testKMS(t, newSSHKey(t, keyType))
 			got, err := kmsPublicKey(context.Background(), client, "test-key")
