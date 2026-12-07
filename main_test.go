@@ -127,14 +127,14 @@ func TestRunDispatchesSign(t *testing.T) {
 
 func TestRunPublicKey(t *testing.T) {
 	isolateGit(t)
-	for _, keyType := range []string{"ed25519", "ecdsa"} {
+	for _, keyType := range allKeys {
 		t.Run(keyType, func(t *testing.T) {
 			key := newSSHKey(t, keyType)
 			var out bytes.Buffer
 			if err := runPublicKey(key, connectLocal, time.Minute, &out); err != nil {
 				t.Fatal(err)
 			}
-			pub, err := os.ReadFile(key + ".pub") // "<type> <base64> test\n"
+			pub, err := os.ReadFile(key + ".pub") // "<type> <base64>[ test]\n"
 			if err != nil {
 				t.Fatal(err)
 			}

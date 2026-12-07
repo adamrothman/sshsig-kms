@@ -13,9 +13,10 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// TestKMS signs with a real KMS key. It confirms that KMS returns Ed25519
-// signatures as their 64 raw bytes and measures KMS's latency. Run it by
-// hand, with credentials from the environment:
+// TestKMS signs with a real KMS key of any supported key spec. It confirms
+// that KMS's signatures are in the format sshsig-kms takes them to be, and
+// measures KMS's latency. Run it by hand, with credentials from the
+// environment:
 //
 //	SSHSIG_KMS_TEST_KEY=arn:aws:kms:… go test -tags integration -run TestKMS -v
 func TestKMS(t *testing.T) {
@@ -57,5 +58,5 @@ func TestKMS(t *testing.T) {
 	t.Logf("%d signatures, once connected: median %v, slowest %v",
 		len(latencies), latencies[len(latencies)/2], latencies[len(latencies)-1])
 
-	sshKeygenVerify(t, pub, "git", message, armor(pub, "git", sig))
+	verify(t, pub, "git", message, armor(pub, "git", sig))
 }

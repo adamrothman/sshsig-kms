@@ -53,11 +53,11 @@ your `PATH` too.
 1. Create the key:
 
    ```sh
-   aws kms create-key --key-spec ECC_NIST_EDWARDS25519 --key-usage SIGN_VERIFY \
+   aws kms create-key --key-spec ECC_NIST_P521 --key-usage SIGN_VERIFY \
      --description "git commit signing"
    ```
 
-   `ECC_NIST_P256` works too.
+   Other key specs work too: see [Key types](#key-types).
 
 2. Allow whoever signs to call `kms:Sign` on the key, and allow
    `kms:GetPublicKey` for the next step. See [IAM policy](#iam-policy).
@@ -101,6 +101,38 @@ git config --global gpg.ssh.allowedSignersFile ~/.ssh/allowed_signers
 git verify-commit HEAD
 ```
 
+## Key types
+
+`sshsig-kms` signs with every kind of KMS signing key that SSH has a key
+type for:
+
+| KMS key spec | SSH key type | KMS signing algorithm |
+|---|---|---|
+| `ML_DSA_44`, `ML_DSA_65`, `ML_DSA_87` | `ssh-mldsa-44`, `ssh-mldsa-65`, `ssh-mldsa-87` | `ML_DSA_SHAKE_256` |
+| `ECC_NIST_P521` | `ecdsa-sha2-nistp521` | `ECDSA_SHA_512` |
+| `ECC_NIST_P384` | `ecdsa-sha2-nistp384` | `ECDSA_SHA_384` |
+| `RSA_2048`, `RSA_3072`, `RSA_4096` | `ssh-rsa`, signing as `rsa-sha2-512` | `RSASSA_PKCS1_V1_5_SHA_512` |
+| `ECC_NIST_P256` | `ecdsa-sha2-nistp256` | `ECDSA_SHA_256` |
+| `ECC_NIST_EDWARDS25519` | `ssh-ed25519` | `ED25519_SHA_512` |
+
+git, OpenSSH and GitHub verify signatures by the ECDSA, RSA and Ed25519
+keys.
+
+**ML-DSA signatures can't yet be verified by OpenSSH or GitHub.** They
+follow
+[draft-sfluhrer-ssh-mldsa](https://datatracker.ietf.org/doc/draft-sfluhrer-ssh-mldsa/),
+which Go's `golang.org/x/crypto/ssh` implements. As of December 2026,
+OpenSSH doesn't: its one ML-DSA key type (`ssh-mldsa44-ed25519`, since
+10.6) pairs an ML-DSA key with an Ed25519 key, which no single KMS key can
+be. So `sshsig-kms` signs with an ML-DSA key, but `git verify-commit`
+can't check the result, and GitHub neither accepts the public key nor
+shows the commits as Verified. For signatures that verify everywhere
+today, use `ECC_NIST_P521` or `RSA_4096`.
+
+To move to another key, create it, repeat the steps under
+[Set up](#set-up) from step 2, and leave the old public key on GitHub and
+in your allowed-signers file, so that the commits it signed still verify.
+
 ## Configuration
 
 `sshsig-kms` reads its settings with `git config --get`, so they have
@@ -142,7 +174,7 @@ with the file in the `credential_process` JSON format.
       "Resource": "arn:aws:kms:us-west-2:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
       "Condition": {
         "StringEquals": {
-          "kms:SigningAlgorithm": "ED25519_SHA_512",
+          "kms:SigningAlgorithm": "ECDSA_SHA_512",
           "kms:MessageType": "RAW"
         }
       }
@@ -157,14 +189,16 @@ with the file in the `credential_process` JSON format.
 }
 ```
 
-For a P-256 key, the signing algorithm is `ECDSA_SHA_256`. The key's key
-policy must let IAM policies grant access, as the default key policy does.
+That signing algorithm is a P-521 key's; [Key types](#key-types) lists the
+others. The key's key policy must let IAM policies grant access, as the
+default key policy does.
 To grant access by alias instead of by key ARN, see AWS's
 [Use aliases to control access to KMS keys](https://docs.aws.amazon.com/kms/latest/developerguide/alias-authorization.html).
 
 ## Limits
 
-- Ed25519 and ECDSA P-256 keys only; no RSA.
+- Only the key specs under [Key types](#key-types). SSH has no key type
+  for `ECC_SECG_P256K1` or `SM2` keys.
 - Linux and macOS.
 - Only the signing git asks for (`-Y sign`). Every other call goes to
   `ssh-keygen` unchanged, except a bare `sshsig-kms`, which names its own
@@ -182,7 +216,9 @@ To grant access by alias instead of by key ARN, see AWS's
 go test ./...
 ```
 
-The tests need `git` and `ssh-keygen`. The end-to-end test builds
+The tests need `git` and `ssh-keygen`, which checks the signatures of
+every key type but ML-DSA; Go's `crypto/mldsa` checks those. The
+end-to-end test builds
 `sshsig-kms` with the `fakekms` build tag, which signs with a local key in
 place of KMS: in that build, `sshsig-kms.key` names a private key file. No
 release binary can do that.

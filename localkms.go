@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto"
 	"crypto/rand"
-	"crypto/sha256"
+	"crypto/rsa"
+	_ "crypto/sha256" // the hashes in prehash
+	_ "crypto/sha512"
 	"crypto/x509"
 	"fmt"
 	"os"
@@ -15,15 +17,26 @@ import (
 )
 
 // localKMS stands in for KMS with a local private key, and answers as KMS
-// does: an Ed25519 signature as its 64 bytes, an ECDSA signature
-// DER-encoded. Tests use it, and so does newKMS in a fakekms build; release
-// builds never reach it.
+// does: an ECDSA signature DER-encoded, any other as its bytes. Tests use
+// it, and so does newKMS in a fakekms build; release builds never reach it.
 type localKMS struct {
 	key     crypto.Signer
+	spec    types.KeySpec
 	keyType keyType
 }
 
-// loadLocalKMS reads an unencrypted OpenSSH private key file to sign with.
+// prehash is the hash KMS applies to a raw message before signing it.
+// Ed25519 and ML-DSA sign the message itself.
+var prehash = map[types.SigningAlgorithmSpec]crypto.Hash{
+	types.SigningAlgorithmSpecEcdsaSha256:          crypto.SHA256,
+	types.SigningAlgorithmSpecEcdsaSha384:          crypto.SHA384,
+	types.SigningAlgorithmSpecEcdsaSha512:          crypto.SHA512,
+	types.SigningAlgorithmSpecRsassaPkcs1V15Sha512: crypto.SHA512,
+}
+
+// loadLocalKMS reads an unencrypted private key file to sign with: in
+// OpenSSH's format or, for an ML-DSA key, which OpenSSH's format doesn't
+// cover, PKCS #8.
 func loadLocalKMS(path string) (localKMS, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -33,8 +46,8 @@ func loadLocalKMS(path string) (localKMS, error) {
 	if err != nil {
 		return localKMS{}, fmt.Errorf("%s: %v", path, err)
 	}
-	// Ed25519 keys come back as *ed25519.PrivateKey, ECDSA keys as
-	// *ecdsa.PrivateKey; both are crypto.Signers.
+	// Every supported key comes back as a pointer to its package's
+	// PrivateKey, which is a crypto.Signer.
 	key, ok := raw.(crypto.Signer)
 	if !ok {
 		return localKMS{}, fmt.Errorf("%s: unsupported private key %T", path, raw)
@@ -47,11 +60,15 @@ func loadLocalKMS(path string) (localKMS, error) {
 	if err != nil {
 		return localKMS{}, err
 	}
-	return localKMS{key: key, keyType: kt}, nil
+	spec := kt.specs[0]
+	if k, ok := key.Public().(*rsa.PublicKey); ok {
+		spec = types.KeySpec(fmt.Sprintf("RSA_%d", k.N.BitLen()))
+	}
+	return localKMS{key: key, spec: spec, keyType: kt}, nil
 }
 
-// connectLocal is a connectFunc for localKMS: keyID names an OpenSSH
-// private key file, and profile is ignored.
+// connectLocal is a connectFunc for localKMS: keyID names a private key
+// file, and profile is ignored.
 func connectLocal(_ context.Context, keyID, _ string) (kmsAPI, error) {
 	l, err := loadLocalKMS(keyID)
 	if err != nil {
@@ -65,12 +82,13 @@ func (l localKMS) Sign(_ context.Context, in *kms.SignInput, _ ...func(*kms.Opti
 		return nil, fmt.Errorf("local key signs %s messages with %s, not %s messages with %s",
 			types.MessageTypeRaw, l.keyType.algorithm, in.MessageType, in.SigningAlgorithm)
 	}
-	message, opts := in.Message, crypto.Hash(0) // Ed25519 signs the message itself
-	if l.keyType.spec == types.KeySpecEccNistP256 {
-		digest := sha256.Sum256(in.Message)
-		message, opts = digest[:], crypto.SHA256
+	message, hash := in.Message, prehash[in.SigningAlgorithm]
+	if hash != 0 {
+		h := hash.New()
+		h.Write(in.Message)
+		message = h.Sum(nil)
 	}
-	sig, err := l.key.Sign(rand.Reader, message, opts)
+	sig, err := l.key.Sign(rand.Reader, message, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +102,7 @@ func (l localKMS) GetPublicKey(_ context.Context, in *kms.GetPublicKeyInput, _ .
 	}
 	return &kms.GetPublicKeyOutput{
 		KeyId:             in.KeyId,
-		KeySpec:           l.keyType.spec,
+		KeySpec:           l.spec,
 		KeyUsage:          types.KeyUsageTypeSignVerify,
 		PublicKey:         der,
 		SigningAlgorithms: []types.SigningAlgorithmSpec{l.keyType.algorithm},

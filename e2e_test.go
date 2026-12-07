@@ -50,7 +50,7 @@ func verifyGood(t *testing.T, repo string, args ...string) {
 }
 
 func TestGitSignsAndVerifies(t *testing.T) {
-	for _, keyType := range []string{"ed25519", "ecdsa"} {
+	for _, keyType := range opensshKeys {
 		t.Run(keyType, func(t *testing.T) {
 			key := newSSHKey(t, keyType)
 			repo := signingRepo(t, key)
@@ -62,6 +62,39 @@ func TestGitSignsAndVerifies(t *testing.T) {
 
 			runGit(t, repo, "tag", "-s", "-m", "signed tag", "v1")
 			verifyGood(t, repo, "verify-tag", "v1")
+		})
+	}
+}
+
+// git's verification commands run ssh-keygen, which has no key types for
+// plain ML-DSA keys. So this checks the signature git stored in the commit:
+// the gpgsig header, which signs the commit without that header.
+func TestGitSignsMLDSA(t *testing.T) {
+	for _, keyType := range mldsaKeys {
+		t.Run(keyType, func(t *testing.T) {
+			key := newSSHKey(t, keyType)
+			repo := signingRepo(t, key)
+			runGit(t, repo, "config", "sshsig-kms.key", key)
+			runGit(t, repo, "commit", "--allow-empty", "-S", "-m", "signed commit")
+
+			var payload, sig strings.Builder
+			inSig := false
+			for line := range strings.Lines(runGit(t, repo, "cat-file", "commit", "HEAD")) {
+				if rest, ok := strings.CutPrefix(line, "gpgsig "); ok {
+					inSig = true
+					sig.WriteString(rest)
+				} else if rest, ok := strings.CutPrefix(line, " "); ok && inSig {
+					sig.WriteString(rest) // a header's later lines are indented
+				} else {
+					inSig = false
+					payload.WriteString(line)
+				}
+			}
+			pub, err := readPublicKey(key + ".pub")
+			if err != nil {
+				t.Fatal(err)
+			}
+			mldsaVerify(t, pub, "git", []byte(payload.String()), []byte(sig.String()))
 		})
 	}
 }
