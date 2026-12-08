@@ -3,8 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
 	"crypto/sha512"
 	"encoding/asn1"
 	"errors"
@@ -41,7 +39,7 @@ func testData(namespace string, message []byte) []byte {
 }
 
 func TestKMSSign(t *testing.T) {
-	for _, keyType := range []string{"ed25519", "ecdsa"} {
+	for _, keyType := range singleKeys {
 		t.Run(keyType, func(t *testing.T) {
 			client, pub := testKMS(t, newSSHKey(t, keyType))
 			message := []byte("message\n")
@@ -49,17 +47,17 @@ func TestKMSSign(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			sshKeygenVerify(t, pub, "git", message, armor(pub, "git", sig))
+			verify(t, pub, "git", message, armor(pub, "git", sig))
 		})
 	}
 }
 
-// ECDSA's r and s are random 256-bit numbers. As SSH mpints, one with its
+// A P-256 key's r and s are random 256-bit numbers. As SSH mpints, one with its
 // high bit set gains a leading zero byte, and one under 2^248 is a byte
 // shorter. Sign until each case has turned up, and check that ssh-keygen
 // accepts it.
 func TestKMSSignECDSAEncodings(t *testing.T) {
-	client, pub := testKMS(t, newSSHKey(t, "ecdsa"))
+	client, pub := testKMS(t, newSSHKey(t, "ecdsa-256"))
 	cases := map[string]func(r, s *big.Int) bool{
 		"r has its high bit set":    func(r, _ *big.Int) bool { return r.BitLen() == 256 },
 		"s has its high bit set":    func(_, s *big.Int) bool { return s.BitLen() == 256 },
@@ -92,9 +90,15 @@ func TestKMSSignECDSAEncodings(t *testing.T) {
 func TestKMSSignRefuses(t *testing.T) {
 	data := testData("git", []byte("message\n"))
 	_, edPub := testKMS(t, newSSHKey(t, "ed25519"))
-	ecKMS, ecPub := testKMS(t, newSSHKey(t, "ecdsa"))
+	ecKMS, ecPub := testKMS(t, newSSHKey(t, "ecdsa-256"))
+	_, rsaPub := testKMS(t, newSSHKey(t, "rsa-2048"))
+	_, mlPub := testKMS(t, newSSHKey(t, "mldsa-65"))
 	otherEd, _ := testKMS(t, newSSHKey(t, "ed25519"))
-	otherEC, _ := testKMS(t, newSSHKey(t, "ecdsa"))
+	otherEC, _ := testKMS(t, newSSHKey(t, "ecdsa-256"))
+	otherRSA, _ := testKMS(t, newSSHKey(t, "rsa-2048"))
+	largerRSA, _ := testKMS(t, newSSHKey(t, "rsa-3072"))
+	otherML, _ := testKMS(t, newSSHKey(t, "mldsa-65"))
+	smallerML, _ := testKMS(t, newSSHKey(t, "mldsa-44"))
 
 	// What KMS returns for ECDSA: DER-encoded (r, s).
 	der := func(r, s int64) []byte {
@@ -122,6 +126,12 @@ func TestKMSSignRefuses(t *testing.T) {
 	}{
 		{"Ed25519 signature by another key", otherEd, edPub, wrongKey},
 		{"ECDSA signature by another key", otherEC, ecPub, wrongKey},
+		{"RSA signature by another key", otherRSA, rsaPub, wrongKey},
+		{"RSA signature by a larger key", largerRSA, rsaPub, wrongKey},
+		{"RSA signature empty", stubKMS{}, rsaPub, wrongKey},
+		{"ML-DSA signature by another key", otherML, mlPub, wrongKey},
+		{"ML-DSA signature by a key of another parameter set", smallerML, mlPub, wrongKey},
+		{"ML-DSA signature empty", stubKMS{}, mlPub, wrongKey},
 		{"Ed25519 signature of zeros", stubKMS{sig: make([]byte, 64)}, edPub, wrongKey},
 		{"Ed25519 signature too short", stubKMS{sig: make([]byte, 63)}, edPub, "KMS key test-key returned a malformed signature: signature is 63 bytes, not 64"},
 		{"Ed25519 signature too long", stubKMS{sig: make([]byte, 65)}, edPub, "signature is 65 bytes, not 64"},
@@ -146,16 +156,11 @@ func TestKMSSignRefuses(t *testing.T) {
 }
 
 func TestKMSSignUnsupportedKeyType(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pub, err := ssh.NewPublicKey(&key.PublicKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = kmsSign(context.Background(), stubKMS{}, "test-key", pub, testData("git", nil))
-	want := "key type ssh-rsa is not supported (ecdsa-sha2-nistp256, ssh-ed25519)"
+	pub, _ := securityKey(t)
+	_, err := kmsSign(context.Background(), stubKMS{}, "test-key", pub, testData("git", nil))
+	want := "key type sk-ssh-ed25519@openssh.com is not supported (ecdsa-sha2-nistp256, ecdsa-sha2-nistp384, " +
+		"ecdsa-sha2-nistp521, ssh-ed25519, ssh-mldsa-44, ssh-mldsa-65, ssh-mldsa-87, ssh-rsa, " +
+		"ssh-mldsa44-ed25519, ssh-mldsa87-p384)"
 	if err == nil || err.Error() != want {
 		t.Errorf("got error %v, want %q", err, want)
 	}
@@ -172,7 +177,7 @@ func (s publicKeyStub) GetPublicKey(context.Context, *kms.GetPublicKeyInput, ...
 }
 
 func TestKMSPublicKey(t *testing.T) {
-	for _, keyType := range []string{"ed25519", "ecdsa"} {
+	for _, keyType := range singleKeys {
 		t.Run(keyType, func(t *testing.T) {
 			client, want := testKMS(t, newSSHKey(t, keyType))
 			got, err := kmsPublicKey(context.Background(), client, "test-key")
@@ -198,9 +203,10 @@ func TestKMSPublicKeyRefuses(t *testing.T) {
 			"KMS key test-key has key usage ENCRYPT_DECRYPT, not SIGN_VERIFY",
 		},
 		{
-			"RSA signing key",
-			&kms.GetPublicKeyOutput{KeySpec: types.KeySpecRsa2048, KeyUsage: types.KeyUsageTypeSignVerify},
-			"KMS key test-key has key spec RSA_2048, which is not supported (ECC_NIST_EDWARDS25519, ECC_NIST_P256)",
+			"key spec with no SSH key type",
+			&kms.GetPublicKeyOutput{KeySpec: types.KeySpecEccSecgP256k1, KeyUsage: types.KeyUsageTypeSignVerify},
+			"KMS key test-key has key spec ECC_SECG_P256K1, which is not supported (ECC_NIST_EDWARDS25519, ECC_NIST_P256, " +
+				"ECC_NIST_P384, ECC_NIST_P521, ML_DSA_44, ML_DSA_65, ML_DSA_87, RSA_2048, RSA_3072, RSA_4096)",
 		},
 		{
 			"malformed public key",

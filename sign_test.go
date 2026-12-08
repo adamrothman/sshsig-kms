@@ -112,10 +112,10 @@ func TestReadPublicKey(t *testing.T) {
 
 func TestReadPublicKeyRefuses(t *testing.T) {
 	key := newSSHKey(t, "ed25519")
-	rsaKey := newSSHKey(t, "rsa")
+	_, skKey := securityKey(t)
 	for _, tt := range []struct{ name, path, want string }{
 		{"private key", key, "holds no SSH public key (user.signingkey must name the public key)"},
-		{"RSA key", rsaKey + ".pub", "key type ssh-rsa is not supported"},
+		{"security key", skKey, "key type sk-ssh-ed25519@openssh.com is not supported"},
 		{"missing file", key + ".missing", "no such file or directory"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -141,11 +141,11 @@ func signFixture(t *testing.T, keyID string, message []byte) string {
 }
 
 func TestRunSign(t *testing.T) {
-	for _, keyType := range []string{"ed25519", "ecdsa"} {
+	for _, keyType := range allKeys {
 		t.Run(keyType, func(t *testing.T) {
 			key := newSSHKey(t, keyType)
 			message := []byte("tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\nsigned\n")
-			file := signFixture(t, key, message)
+			file := signFixture(t, strings.Join(keyIDs(key), " "), message)
 
 			args := []string{"-Y", "sign", "-n", "git", "-f", key + ".pub", file}
 			if err := runSign(args, connectLocal, time.Minute); err != nil {
@@ -160,7 +160,7 @@ func TestRunSign(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			sshKeygenVerify(t, pub, "git", message, sig)
+			verify(t, pub, "git", message, sig)
 		})
 	}
 }
@@ -185,7 +185,8 @@ func TestRunSignUsesProfile(t *testing.T) {
 func TestRunSignFails(t *testing.T) {
 	key := newSSHKey(t, "ed25519")
 	other := newSSHKey(t, "ed25519")
-	rsaKey := newSSHKey(t, "rsa")
+	composite := newSSHKey(t, "mldsa44-ed25519")
+	_, skKey := securityKey(t)
 	for _, tt := range []struct {
 		name    string
 		keyID   string // sshsig-kms.key, or "" to leave it unset
@@ -194,7 +195,11 @@ func TestRunSignFails(t *testing.T) {
 	}{
 		{"key in git config is another key", other, key + ".pub", "KMS key " + other + " did not produce a signature for the key in user.signingkey"},
 		{"no key in git config", "", key + ".pub", "no KMS key configured: set sshsig-kms.key in git config"},
-		{"unsupported key type", key, rsaKey + ".pub", "key type ssh-rsa is not supported"},
+		{"unsupported key type", key, skKey, "key type sk-ssh-ed25519@openssh.com is not supported"},
+		{"composite key with one key in git config", composite, composite + ".pub", "user.signingkey is a ssh-mldsa44-ed25519 key, which two KMS keys sign for: " +
+			"set sshsig-kms.key to its ML-DSA key's ARN, then its ssh-ed25519 key's"},
+		{"two keys in git config for one key", key + " " + other, key + ".pub", "sshsig-kms.key names 2 KMS keys, but user.signingkey is a ssh-ed25519 key, which one key signs for"},
+		{"composite key with its keys the wrong way round", composite + ".classical " + composite, composite + ".pub", "if they are the wrong way round, put the ML-DSA key first, then the ssh-ed25519 key"},
 		{"key file holds a private key", key, key, "holds no SSH public key"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

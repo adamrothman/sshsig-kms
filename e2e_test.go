@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -50,7 +51,7 @@ func verifyGood(t *testing.T, repo string, args ...string) {
 }
 
 func TestGitSignsAndVerifies(t *testing.T) {
-	for _, keyType := range []string{"ed25519", "ecdsa"} {
+	for _, keyType := range opensshKeys {
 		t.Run(keyType, func(t *testing.T) {
 			key := newSSHKey(t, keyType)
 			repo := signingRepo(t, key)
@@ -62,6 +63,40 @@ func TestGitSignsAndVerifies(t *testing.T) {
 
 			runGit(t, repo, "tag", "-s", "-m", "signed tag", "v1")
 			verifyGood(t, repo, "verify-tag", "v1")
+		})
+	}
+}
+
+// git's verification commands run ssh-keygen, which has no key types for
+// plain ML-DSA keys, and the composite ones only if it's recent. So this
+// checks the signature git stored in the commit: the gpgsig header, which
+// signs the commit without that header.
+func TestGitSignsMLDSA(t *testing.T) {
+	for _, keyType := range slices.Concat(mldsaKeys, compositeKeys) {
+		t.Run(keyType, func(t *testing.T) {
+			key := newSSHKey(t, keyType)
+			repo := signingRepo(t, key)
+			runGit(t, repo, "config", "sshsig-kms.key", strings.Join(keyIDs(key), " "))
+			runGit(t, repo, "commit", "--allow-empty", "-S", "-m", "signed commit")
+
+			var payload, sig strings.Builder
+			inSig := false
+			for line := range strings.Lines(runGit(t, repo, "cat-file", "commit", "HEAD")) {
+				if rest, ok := strings.CutPrefix(line, "gpgsig "); ok {
+					inSig = true
+					sig.WriteString(rest)
+				} else if rest, ok := strings.CutPrefix(line, " "); ok && inSig {
+					sig.WriteString(rest) // a header's later lines are indented
+				} else {
+					inSig = false
+					payload.WriteString(line)
+				}
+			}
+			pub, err := readPublicKey(key + ".pub")
+			if err != nil {
+				t.Fatal(err)
+			}
+			verify(t, pub, "git", []byte(payload.String()), []byte(sig.String()))
 		})
 	}
 }
@@ -135,16 +170,20 @@ func TestGitSigningFails(t *testing.T) {
 
 func TestBinaryPublicKey(t *testing.T) {
 	isolateGit(t)
-	key := newSSHKey(t, "ed25519")
-	out, err := exec.Command(testBinary(t), "public-key", key).Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	pub, err := os.ReadFile(key + ".pub")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := strings.Join(strings.Fields(string(pub))[:2], " ") + "\n"; string(out) != want {
-		t.Errorf("printed %q, want %q", out, want)
+	for _, keyType := range []string{"ed25519", "mldsa44-ed25519"} {
+		t.Run(keyType, func(t *testing.T) {
+			key := newSSHKey(t, keyType)
+			out, err := exec.Command(testBinary(t), append([]string{"public-key"}, keyIDs(key)...)...).Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			pub, err := os.ReadFile(key + ".pub")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := strings.Join(strings.Fields(string(pub))[:2], " ") + "\n"; string(out) != want {
+				t.Errorf("printed %q, want %q", out, want)
+			}
+		})
 	}
 }

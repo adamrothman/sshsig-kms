@@ -2,10 +2,15 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/mldsa"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -13,20 +18,113 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// newSSHKey generates an unencrypted key pair with ssh-keygen and returns
-// the private key's path; the public key is at that path plus ".pub".
-// keyType is an ssh-keygen -t type: "ed25519", "ecdsa" (P-256) or "rsa".
+// The keys the tests sign with, as newSSHKey names them: one for every KMS
+// key spec sshsig-kms supports, and one for every composite of two.
+// Every OpenSSH verifies signatures by the first group. None has key types
+// for plain ML-DSA keys, the second, and only recent ones have the
+// composites.
+var (
+	opensshKeys   = []string{"ed25519", "ecdsa-256", "ecdsa-384", "ecdsa-521", "rsa-2048", "rsa-3072", "rsa-4096"}
+	mldsaKeys     = []string{"mldsa-44", "mldsa-65", "mldsa-87"}
+	compositeKeys = []string{"mldsa44-ed25519", "mldsa87-p384"}
+	singleKeys    = slices.Concat(opensshKeys, mldsaKeys)
+	allKeys       = slices.Concat(singleKeys, compositeKeys)
+)
+
+// newSSHKey generates an unencrypted key pair and returns the private key's
+// path; the public key is at that path plus ".pub". keyType is an
+// ssh-keygen -t type or "mldsa", then "-" and a size unless ssh-keygen's
+// default will do. Or it names a composite key, which is two private keys:
+// keyIDs gives the paths of both.
 func newSSHKey(t *testing.T, keyType string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "id_"+keyType)
-	args := []string{"-q", "-t", keyType, "-N", "", "-C", "test", "-f", path}
-	if keyType == "ecdsa" {
-		args = append(args, "-b", "256")
+	composite, ok := compositeTypes["ssh-"+keyType]
+	if !ok {
+		writeKey(t, path, keyType)
+		return path
+	}
+	writeKey(t, path, "mldsa-"+strings.TrimPrefix(composite.params.String(), "ML-DSA-"))
+	writeKey(t, path+".classical", map[string]string{
+		ssh.KeyAlgoED25519:  "ed25519",
+		ssh.KeyAlgoECDSA384: "ecdsa-384",
+	}[composite.classical])
+	_, mldsaKey := testKMS(t, path)
+	_, classical := testKMS(t, path+".classical")
+	pub, err := newCompositeKey(mldsaKey, classical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path+".pub", ssh.MarshalAuthorizedKey(pub))
+	return path
+}
+
+// keyIDs returns what stands for KMS key ARNs for the key newSSHKey made at
+// path: the path or, for a composite key, the paths of its ML-DSA private
+// key and then its classical one. Joined by a space, they are the key's
+// sshsig-kms.key.
+func keyIDs(path string) []string {
+	if _, err := os.Stat(path + ".classical"); err != nil {
+		return []string{path}
+	}
+	return []string{path, path + ".classical"}
+}
+
+// writeKey generates a key pair of one key, as newSSHKey describes, at
+// path.
+func writeKey(t *testing.T, path, keyType string) {
+	t.Helper()
+	kind, size, _ := strings.Cut(keyType, "-")
+	if kind == "mldsa" {
+		writeMLDSAKey(t, path, size)
+		return
+	}
+	args := []string{"-q", "-t", kind, "-N", "", "-C", "test", "-f", path}
+	if size != "" {
+		args = append(args, "-b", size)
 	}
 	if out, err := exec.Command("ssh-keygen", args...).CombinedOutput(); err != nil {
 		t.Fatalf("ssh-keygen: %v\n%s", err, out)
 	}
-	return path
+}
+
+// writeMLDSAKey generates an ML-DSA key pair of the parameter set size
+// ("44", "65" or "87") and writes it as ssh-keygen would. OpenSSH has no
+// format for an ML-DSA private key, so that file is PKCS #8.
+func writeMLDSAKey(t *testing.T, path, size string) {
+	t.Helper()
+	params := map[string]mldsa.Parameters{"44": mldsa.MLDSA44(), "65": mldsa.MLDSA65(), "87": mldsa.MLDSA87()}
+	key, err := mldsa.GenerateKey(params[size])
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := ssh.NewPublicKey(key.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+	writeFile(t, path+".pub", ssh.MarshalAuthorizedKey(pub))
+}
+
+// securityKey returns the public key of a FIDO security key, a key type
+// sshsig-kms can't sign with, and the path of a file holding it.
+func securityKey(t *testing.T) (ssh.PublicKey, string) {
+	t.Helper()
+	pub, err := ssh.ParsePublicKey(ssh.Marshal(struct {
+		Type        string
+		Key         []byte
+		Application string
+	}{ssh.KeyAlgoSKED25519, make([]byte, ed25519.PublicKeySize), "ssh:"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "id_ed25519_sk.pub")
+	writeFile(t, path, ssh.MarshalAuthorizedKey(pub))
+	return pub, path
 }
 
 // writeFile writes data to path, failing the test if it can't.
@@ -66,6 +164,80 @@ func sshKeygenVerify(t *testing.T, pub ssh.PublicKey, namespace string, message,
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("ssh-keygen -Y verify: %v\n%s", err, out)
 	}
+}
+
+// opensshKeyTypes lists the key types of the OpenSSH on PATH.
+var opensshKeyTypes = sync.OnceValue(func() []string {
+	out, _ := exec.Command("ssh", "-Q", "key").Output()
+	return strings.Fields(string(out))
+})
+
+// verify checks that sig, an armored signature, is pub's signature of
+// message in namespace: with ssh-keygen if it has pub's key type, as it
+// must unless that's an ML-DSA one, and otherwise with goVerify.
+func verify(t *testing.T, pub ssh.PublicKey, namespace string, message, sig []byte) {
+	t.Helper()
+	if !strings.Contains(pub.Type(), "mldsa") || slices.Contains(opensshKeyTypes(), pub.Type()) {
+		sshKeygenVerify(t, pub, namespace, message, sig)
+	} else {
+		goVerify(t, pub, namespace, message, sig)
+	}
+}
+
+// goVerify does for an ML-DSA key what sshKeygenVerify does for the others.
+// It checks the signature in sig with crypto/mldsa or, for a composite key,
+// with the key's own Verify, which TestCompositeVerifiesOpenSSH holds to
+// signatures OpenSSH made.
+func goVerify(t *testing.T, pub ssh.PublicKey, namespace string, message, sig []byte) {
+	t.Helper()
+	signature := unarmor(t, pub, namespace, sig)
+	data := testData(namespace, message)
+	if key, ok := pub.(ssh.CryptoPublicKey); ok {
+		if err := mldsa.Verify(key.CryptoPublicKey().(*mldsa.PublicKey), data, signature.Blob, nil); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := pub.Verify(data, signature); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// unarmor decodes sig, an armored signature, field by field as
+// PROTOCOL.sshsig lays it out, checks that the fields are those of a
+// signature by pub in namespace, and returns the signature inside.
+func unarmor(t *testing.T, pub ssh.PublicKey, namespace string, sig []byte) *ssh.Signature {
+	t.Helper()
+	block, rest := pem.Decode(sig)
+	if block == nil || block.Type != "SSH SIGNATURE" || len(rest) > 0 {
+		t.Fatalf("not an armored SSH signature:\n%s", sig)
+	}
+	blob, ok := bytes.CutPrefix(block.Bytes, []byte("SSHSIG"))
+	if !ok {
+		t.Fatal("the signature doesn't begin SSHSIG")
+	}
+	var fields struct {
+		Version                      uint32
+		PublicKey                    []byte
+		Namespace, Reserved, HashAlg string
+		Signature                    []byte
+	}
+	if err := ssh.Unmarshal(blob, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if fields.Version != 1 || !bytes.Equal(fields.PublicKey, pub.Marshal()) ||
+		fields.Namespace != namespace || fields.Reserved != "" || fields.HashAlg != "sha512" {
+		t.Fatalf("signature fields are %+v", fields)
+	}
+	var signature struct {
+		Format string
+		Blob   []byte
+	}
+	if err := ssh.Unmarshal(fields.Signature, &signature); err != nil {
+		t.Fatal(err)
+	}
+	if signature.Format != pub.Type() {
+		t.Fatalf("signature format is %s, want %s", signature.Format, pub.Type())
+	}
+	return &ssh.Signature{Format: signature.Format, Blob: signature.Blob}
 }
 
 // isolateGit gives git an empty global config of its own and no system

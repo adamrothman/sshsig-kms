@@ -5,7 +5,8 @@ Status: built, 2026-10-04; not yet released.
 `sshsig-kms` signs git commits and tags with an SSH key held in AWS KMS.
 git runs it as `gpg.ssh.program`, in place of `ssh-keygen`. The private
 key never leaves KMS, and nothing about it runs as a server: no
-`ssh-agent`, no socket, just one KMS call per signature.
+`ssh-agent`, no socket, just one KMS call per signature, or two for a
+composite key.
 
 ## Why
 
@@ -42,8 +43,8 @@ the tool is specific to that.
 - Fail closed: never write a signature that doesn't verify against the
   key git asked for.
 
-Not goals: RSA keys, an `ssh-agent`, key providers other than AWS KMS,
-and signing outside git's `gpg.ssh.program` contract.
+Not goals: an `ssh-agent`, key providers other than AWS KMS, and signing
+outside git's `gpg.ssh.program` contract.
 
 ## Interface
 
@@ -82,6 +83,8 @@ its own commands and pointing to the README.
   SSH public key line (`ssh-ed25519 AAAA…`). It checks the key is
   `SIGN_VERIFY` with a supported key spec, and is what you register on
   GitHub and point `user.signingkey` at. It needs `kms:GetPublicKey`.
+  With two ARNs, an ML-DSA key's and then a classical key's, it prints
+  their [composite](#composite-ml-dsa-keys) public key.
 - `sshsig-kms version` prints the version it was built as.
 
 ## Configuration
@@ -107,6 +110,7 @@ runs):
 
 - `sshsig-kms.key` (required): the KMS key's ARN, or an alias ARN. The
   region comes from the ARN, so there's no region setting.
+  For a [composite key](#composite-ml-dsa-keys), its two keys' ARNs.
 - `sshsig-kms.profile` (optional): an AWS profile for `sshsig-kms`
   alone. Without it, credentials come from the AWS SDK's default chain
   (environment, shared config and SSO, IMDS). `AWS_PROFILE` would also
@@ -136,7 +140,9 @@ can use `credential_process = /bin/cat <file>`, with the file in the
    SHA-512 is `ssh-keygen`'s default. For the namespace `git` this is 95
    bytes, well within KMS's 4,096-byte limit for raw messages.
 5. Ask KMS to sign it (`Sign`, `MessageType: RAW`), with the algorithm
-   the key type calls for (table below).
+   the key type calls for (table below). A
+   [composite key](#composite-ml-dsa-keys) takes two calls, one to each
+   of its KMS keys.
 6. Encode KMS's output as an SSH signature.
 7. Verify that signature against the public key from `<keyfile>`. If it
    doesn't verify, fail: the ARN names a different key, or KMS returned
@@ -151,7 +157,37 @@ can use `credential_process = /bin/cat <file>`, with the file in the
 | SSH key type | KMS key spec | KMS signing algorithm | KMS returns | SSH signature |
 |---|---|---|---|---|
 | `ssh-ed25519` | `ECC_NIST_EDWARDS25519` | `ED25519_SHA_512` (PureEdDSA over the message) | the 64-byte signature | `string("ssh-ed25519") ‖ string(64 bytes)` |
-| `ecdsa-sha2-nistp256` | `ECC_NIST_P256` | `ECDSA_SHA_256` (KMS hashes the message with SHA-256) | DER `(r, s)` | `string("ecdsa-sha2-nistp256") ‖ string(mpint(r) ‖ mpint(s))` |
+| `ecdsa-sha2-nistp256`, `-nistp384`, `-nistp521` | `ECC_NIST_P256`, `_P384`, `_P521` | `ECDSA_SHA_256`, `_384`, `_512` (KMS hashes the message) | DER `(r, s)` | `string(key type) ‖ string(mpint(r) ‖ mpint(s))` |
+| `ssh-rsa` | `RSA_2048`, `_3072`, `_4096` | `RSASSA_PKCS1_V1_5_SHA_512` (KMS hashes the message) | the signature, as long as the modulus | `string("rsa-sha2-512") ‖ string(signature)` |
+| `ssh-mldsa-44`, `-65`, `-87` | `ML_DSA_44`, `_65`, `_87` | `ML_DSA_SHAKE_256` (pure ML-DSA over the message, empty context) | the signature | `string(key type) ‖ string(signature)` |
+
+These are all of KMS's signing key specs that SSH has a key type for,
+which leaves out `ECC_SECG_P256K1` and `SM2`. The first version signed
+with Ed25519 and P-256 only; the rest came on 2026-12-07, after the
+guidance of that month to move off 256-bit curves.
+
+- **ECDSA.** SSH fixes the hash for each curve (RFC 5656), and KMS offers
+  each curve that same hash, so there's nothing to choose.
+- **RSA.** SSH has one RSA key type whatever the key's size, and names the
+  hash in the signature instead. `ssh-keygen -Y sign` makes `rsa-sha2-512`
+  signatures (RFC 8332), which are PKCS #1 v1.5; SSH has no RSA-PSS, so
+  KMS's `RSASSA_PSS` algorithms go unused.
+- **ML-DSA.** The key types are those of
+  [draft-sfluhrer-ssh-mldsa](https://datatracker.ietf.org/doc/draft-sfluhrer-ssh-mldsa/)
+  (-08), as `golang.org/x/crypto/ssh` implements them: one ML-DSA key,
+  signing the message itself with an empty context. That is what KMS's
+  `Sign` makes of a raw message, so each signature is still one KMS call.
+  **Nothing but Go verifies these yet.** OpenSSH took another route: its
+  ML-DSA key types are composites, each an ML-DSA key and a classical one
+  signing together, which `sshsig-kms` signs with too: see
+  [Composite ML-DSA keys](#composite-ml-dsa-keys). So for a plain ML-DSA
+  key `ssh-keygen` can't do git's verification, and GitHub, which as of
+  December 2026 accepts no ML-DSA key of either kind, shows the commits
+  as Unverified.
+
+A signature whose length depends on the key (RSA, ML-DSA) is passed on
+as KMS returns it: one of the wrong length is a signature by a key of
+another size, which step 7 reports as such.
 
 KMS has signed with Ed25519 since 2025-11-07. AWS documents the DER
 encoding of ECDSA signatures (ANSI X9.62, RFC 3279) but not the format of
@@ -176,8 +212,9 @@ Every failure exits with status 1 and one line on stderr, beginning
 `sshsig-kms:` and saying what to fix, for example:
 
 - `sshsig-kms: no KMS key configured: set sshsig-kms.key in git config`
-- `sshsig-kms: key type ssh-rsa is not supported (ssh-ed25519, ecdsa-sha2-nistp256)`
+- `sshsig-kms: key type sk-ssh-ed25519@openssh.com is not supported (ecdsa-sha2-nistp256, …, ssh-rsa)`
 - `sshsig-kms: KMS key arn:aws:kms:…:key/… did not produce a signature for the key in user.signingkey`
+- `sshsig-kms: user.signingkey is a ssh-mldsa44-ed25519 key, which two KMS keys sign for: set sshsig-kms.key to its ML-DSA key's ARN, then its ssh-ed25519 key's`
 - AWS's own errors (expired credentials, access denied, a disabled key),
   passed through after the prefix.
 
@@ -200,8 +237,8 @@ mislead here.
 
 The README walks through this; in outline:
 
-1. Create the key: `aws kms create-key --key-spec ECC_NIST_EDWARDS25519
-   --key-usage SIGN_VERIFY`.
+1. Create the key: `aws kms create-key --key-spec ECC_NIST_P521
+   --key-usage SIGN_VERIFY`, or another key spec from the table above.
 2. Allow whoever signs `kms:Sign` on it, ideally with a
    `kms:SigningAlgorithm` condition, and allow `kms:GetPublicKey` for
    setup.
@@ -214,23 +251,37 @@ The README walks through this; in outline:
 ## Testing
 
 - **Against OpenSSH as the reference.** With a local key standing in for
-  KMS, Ed25519 output must be byte-identical to `ssh-keygen -Y sign`'s:
-  Ed25519 is deterministic, so any encoding mistake shows. ECDSA output
-  must pass `ssh-keygen -Y verify`, including signatures whose `r` or `s`
-  has leading zero bytes or its high bit set, which the mpint encoding
-  must handle.
+  KMS, Ed25519 and RSA output must be byte-identical to `ssh-keygen -Y
+  sign`'s: both are deterministic, so any encoding mistake shows. Output
+  for every key spec but ML-DSA's must pass `ssh-keygen -Y verify`,
+  including P-256 signatures whose `r` or `s` has leading zero bytes or
+  its high bit set, which the mpint encoding must handle.
+- **Plain ML-DSA against Go.** OpenSSH can't check these, so the tests
+  decode the signature field by field themselves and verify it with
+  `crypto/mldsa`. That shares Go's reading of the draft with the code
+  under test; there's no second implementation to check against.
+- **Composites against OpenSSH's own signatures.** Few installed
+  OpenSSHs have the composite key types yet, and CI's don't. So
+  `testdata/openssh` holds the public keys and signatures of OpenSSH's
+  own SSHSIG tests, for both types, and the composite key's `Verify`
+  must accept them and refuse them with either half changed. That
+  `Verify` then checks the signatures made here. Where the `ssh-keygen`
+  on `PATH` does have a composite type, the tests use it instead.
 - **KMS behind an interface.** Tests feed it what KMS returns (DER for
-  ECDSA, 64 bytes for Ed25519) and malformed variants, and check that a
-  signature from a different key is refused.
+  ECDSA, the signature's bytes otherwise) and malformed variants, and
+  check that a signature from a different key, or a key of a different
+  size, is refused.
 - **End to end with git.** A temporary repository, a real `git commit
-  -S`, then `git verify-commit` and `git log --show-signature`. The
+  -S`, then `git verify-commit` and `git log --show-signature`; for
+  ML-DSA and composite keys, the signature is read out of the commit and
+  verified as above. The
   binary under test signs with a local key, a substitution compiled in
   only under a test build tag (`fakekms`), so no released binary can be
   pointed at a local key.
 - **Against real KMS.** An integration test behind the `integration`
   build tag, run by hand with a key ARN and credentials from the
-  environment. It confirms the Ed25519 format and measures latency. CI
-  has no AWS access.
+  environment. It confirms the format of that key's signatures and
+  measures latency. CI has no AWS access.
 
 ## CI
 
@@ -280,7 +331,8 @@ Found while designing, for whoever builds it:
 - **Converting KMS's public key.** `GetPublicKey` returns a DER
   SubjectPublicKeyInfo. `x509.ParsePKIXPublicKey`, then
   `ssh.NewPublicKey`, then `ssh.MarshalAuthorizedKey` turn it into the
-  SSH public key line, for Ed25519 and P-256 alike (checked offline).
+  SSH public key line, for every supported key spec (checked offline;
+  ML-DSA needs Go 1.27).
   Don't rely on `ssh-keygen -i -m PKCS8` instead: OpenSSH 10.3 on macOS
   can't import an Ed25519 key in that form.
 
@@ -303,6 +355,127 @@ Found while designing, for whoever builds it:
   restart to see a change; git config is read fresh on every run.
 - **An SSHSIG library** (`github.com/hiddeco/sshsig`). It would work; the
   encoding is small enough, and central enough, to own and test here.
+
+## Composite ML-DSA keys
+
+OpenSSH's ML-DSA key types are the composites of
+draft-ietf-sshm-composite-sigs-01 (over
+draft-ietf-lamps-pq-composite-sigs-18): an ML-DSA key and a classical
+key that sign together, so a signature holds while either algorithm
+does. `ssh-mldsa44-ed25519` has been in OpenSSH, and on by default,
+since 10.6; `ssh-mldsa87-p384` reached its development branch on
+2026-12-05 and is in no release yet. `sshsig-kms` signs with both, read
+from OpenSSH's source (`ssh-mldsa-eddsa.c`, `ssh-mldsa-ecdsa.c`).
+
+| | `ssh-mldsa44-ed25519` | `ssh-mldsa87-p384` |
+|---|---|---|
+| Label | `COMPSIG-MLDSA44-Ed25519-SHA512` | `COMPSIG-MLDSA87-ECDSA-P384-SHA512` |
+| KMS keys | `ML_DSA_44`, `ECC_NIST_EDWARDS25519` | `ML_DSA_87`, `ECC_NIST_P384` |
+| Public key | `string(type) ‖ string(ML-DSA key ‖ 32-byte Ed25519 key)` | `string(type) ‖ string(ML-DSA key ‖ string(P-384 point))` |
+| Signature | `string(type) ‖ string(ML-DSA signature ‖ 64-byte Ed25519 signature)` | `string(type) ‖ string(ML-DSA signature ‖ mpint(r) ‖ mpint(s))` |
+
+Both keys sign
+
+    M' = "CompositeAlgorithmSignatures2025" ‖ label ‖ byte(0) ‖ SHA-512(data)
+
+where `data` is step 4's, and the zero byte is the length of an
+application context that SSH leaves empty.
+
+- **The classical key** signs M' as it would sign anything: `Sign` with
+  `MessageType: RAW` and the key type's own algorithm, giving the same
+  bytes as that key type's SSH signature blob.
+- **The ML-DSA key** signs M' with the label as its context. `Sign` has
+  no parameter for a context, but it does take the 64-byte message
+  representative μ of FIPS 204 (`MessageType: EXTERNAL_MU`), which
+  carries one. So `sshsig-kms` computes
+
+      μ = SHAKE256(SHAKE256(ML-DSA public key, 64) ‖ byte(0) ‖ byte(len(label)) ‖ label ‖ M', 64)
+
+  from the ML-DSA key in `user.signingkey`, and KMS signs that.
+
+The two `Sign` calls go out at once, so a composite signature takes no
+longer than any other. Each half is verified against its half of
+`user.signingkey` (step 7), and a failure names the KMS key at fault.
+
+In git config, `sshsig-kms.key` holds both ARNs, with a space between:
+the ML-DSA key's and then the classical key's, the order of the key
+type's name. `sshsig-kms public-key` takes them the same way, and prints
+the composite public key.
+
+- **One setting, not two.** A repository that overrode one of a pair of
+  settings would inherit the other, and sign with keys that don't belong
+  together. One value is overridden whole. (Two values of one setting
+  wouldn't do either: `git config --get` gives the last, which is what
+  lets a repository override global config.)
+- **Nothing in the value says which key is which**, and finding out from
+  KMS would cost a call and a permission on every signature. Instead, a
+  mistake is caught: KMS refuses a signing algorithm that doesn't suit
+  the key (`InvalidKeyUsageException`), and when it refuses both keys,
+  as it does when they are each in the other's place, the error says to
+  put the ML-DSA key first. An alias ARN can carry the label, for anyone
+  who wants it in the value.
+
+Each key has its own client, so the two can be in different regions, at
+the cost of resolving credentials twice.
+
+`x/crypto/ssh` has neither key type, so `composite.go` implements
+`ssh.PublicKey` for them: parsing, encoding and verifying.
+
+What this buys today is `git verify-commit` with OpenSSH 10.6 or later.
+As of December 2026 GitHub accepts no ML-DSA key of either kind; the
+open requests there are for `ssh-mldsa44-ed25519`.
+
+**`ssh-mldsa87-p384` may change.** Its draft is at -01 and OpenSSH
+hasn't released it; `ssh-mldsa44-ed25519` itself was renamed between
+10.4 and 10.6, which orphaned keys made with 10.4. If the format
+changes before release, signatures made now would stop verifying.
+`sshsig-kms` follows OpenSSH's development branch as of commit
+`0b7ebf7749a6`.
+
+## Answered by the second run against real KMS
+
+On 2026-12-07, for the key types added that day, with `ML_DSA_87`,
+`ECC_NIST_P384`, `ECC_NIST_P521` and `RSA_4096` keys in us-west-2, from a
+Mac with OpenSSH 10.5p1 and credentials from an SSO profile:
+
+- **How KMS signs a raw message with an ML-DSA key:** with an empty
+  context, as the plain ML-DSA key types need. This was an inference
+  from `Sign` having no context parameter. `ssh-mldsa-87` signatures
+  passed step 7's check and `crypto/mldsa`.
+- **Whether KMS signs a μ computed here** (`MessageType: EXTERNAL_MU`),
+  as the composites need: it does. `ssh-mldsa87-p384` signatures, from
+  the `ML_DSA_87` and `ECC_NIST_P384` keys, passed both halves of step
+  7's check.
+- **ECDSA and RSA:** `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521` and
+  `rsa-sha2-512` signatures passed `ssh-keygen -Y verify`, and git
+  verified a real commit signed with the P-521 key.
+- **A composite's keys the wrong way round:** KMS refused both with
+  `InvalidKeyUsageException`, so the error said to put the ML-DSA key
+  first.
+- **Latency:** once connected, a median of 48–53 ms per signature for
+  every key type, the composite included, its two calls going out at
+  once. A whole `git commit -S` with the P-521 key took 0.83 s.
+
+Still to see:
+
+- **OpenSSH verifying a composite signature made here.** No released
+  OpenSSH has `ssh-mldsa87-p384`, and that Mac's 10.5 has only 10.4's
+  experimental `ssh-mldsa44-ed25519@openssh.com`. Until then the tests'
+  claim rests on `testdata/openssh`.
+- **`ssh-mldsa44-ed25519` against KMS.** It differs from the composite
+  that ran only in its Ed25519 half, which KMS signs as it did in the
+  first run.
+- **`ML_DSA_44`, `ML_DSA_65`, `RSA_2048` and `RSA_3072` keys**, which
+  sign with the same algorithms as the keys that ran.
+- **GitHub** showing a commit signed with a P-384, P-521 or RSA key from
+  KMS as Verified.
+
+To check a key:
+
+    SSHSIG_KMS_TEST_KEY=arn:aws:kms:… go test -tags integration -run '^TestKMS$' -v
+
+`SSHSIG_KMS_TEST_KEY` is what `sshsig-kms.key` would be, so for a
+composite it is both keys' ARNs.
 
 ## Answered by the first run against real KMS
 

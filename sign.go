@@ -83,7 +83,12 @@ func readPublicKey(keyFile string) (ssh.PublicKey, error) {
 	}
 	pub, _, _, _, err := ssh.ParseAuthorizedKey(data)
 	if err != nil {
-		return nil, fmt.Errorf("%s holds no SSH public key (user.signingkey must name the public key)", keyFile)
+		// x/crypto/ssh doesn't know OpenSSH's composite key types.
+		composite, err := parseCompositeKeyLine(data)
+		if err != nil {
+			return nil, fmt.Errorf("%s holds no SSH public key (user.signingkey must name the public key)", keyFile)
+		}
+		return composite, nil
 	}
 	if _, err := lookupKeyType(pub.Type()); err != nil {
 		return nil, err
@@ -105,9 +110,36 @@ func hashFile(path string) ([]byte, error) {
 	return h.Sum(nil), nil
 }
 
+// sign signs data for pub with the KMS keys keyIDs: one key or, for a
+// composite key, its ML-DSA key and then its classical key. It connects
+// with connect and the AWS profile.
+func sign(ctx context.Context, connect connectFunc, profile string, keyIDs []string, pub ssh.PublicKey, data []byte) (*ssh.Signature, error) {
+	composite, isComposite := pub.(*compositeKey)
+	switch {
+	case isComposite && len(keyIDs) != 2:
+		return nil, fmt.Errorf("user.signingkey is a %s key, which two KMS keys sign for: "+
+			"set sshsig-kms.key to its ML-DSA key's ARN, then its %s key's", pub.Type(), composite.classical.Type())
+	case !isComposite && len(keyIDs) != 1:
+		return nil, fmt.Errorf("sshsig-kms.key names %d KMS keys, but user.signingkey is a %s key, which one key signs for",
+			len(keyIDs), pub.Type())
+	}
+	var keys []kmsKey
+	for _, id := range keyIDs {
+		client, err := connect(ctx, id, profile)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, kmsKey{client, id})
+	}
+	if isComposite {
+		return kmsSignComposite(ctx, keys[0], keys[1], composite, data)
+	}
+	return kmsSign(ctx, keys[0].client, keys[0].id, pub, data)
+}
+
 // runSign carries out a -Y sign call: it signs the file with the KMS key in
-// git config, connecting with connect, and writes the signature to
-// <file>.sig. It gives up after timeout.
+// git config, or the two of a composite key, connecting with connect, and
+// writes the signature to <file>.sig. It gives up after timeout.
 func runSign(args []string, connect connectFunc, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -120,11 +152,11 @@ func runSign(args []string, connect connectFunc, timeout time.Duration) error {
 	if err != nil {
 		return err
 	}
-	keyID, err := gitConfig("sshsig-kms.key")
+	keyIDs, err := gitConfig("sshsig-kms.key")
 	if err != nil {
 		return err
 	}
-	if keyID == "" {
+	if keyIDs == "" {
 		return errors.New("no KMS key configured: set sshsig-kms.key in git config")
 	}
 	profile, err := gitConfig("sshsig-kms.profile")
@@ -136,11 +168,7 @@ func runSign(args []string, connect connectFunc, timeout time.Duration) error {
 		return err
 	}
 
-	client, err := connect(ctx, keyID, profile)
-	if err != nil {
-		return err
-	}
-	sig, err := kmsSign(ctx, client, keyID, pub, signedData(req.namespace, digest))
+	sig, err := sign(ctx, connect, profile, strings.Fields(keyIDs), pub, signedData(req.namespace, digest))
 	if err != nil {
 		if ctx.Err() != nil {
 			return fmt.Errorf("no signature within %v: %w", timeout, err)

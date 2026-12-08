@@ -2,15 +2,13 @@ package main
 
 import (
 	"bytes"
-	"crypto/rand"
+	"context"
 	"crypto/sha512"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"golang.org/x/crypto/ssh"
 )
 
 func TestSignedDataLength(t *testing.T) {
@@ -22,30 +20,24 @@ func TestSignedDataLength(t *testing.T) {
 	}
 }
 
-// Ed25519 signatures are deterministic, so a signature by the same key over
-// the same message must match ssh-keygen's byte for byte.
+// Ed25519 and RSA (PKCS #1 v1.5) signatures are deterministic, so a
+// signature by the same key over the same message must match ssh-keygen's
+// byte for byte.
 func TestArmorMatchesSSHKeygen(t *testing.T) {
-	keyPath := newSSHKey(t, "ed25519")
-	pemBytes, err := os.ReadFile(keyPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signer, err := ssh.ParsePrivateKey(pemBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
 	message := []byte("tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\ncommit message\n")
-	digest := sha512.Sum512(message)
 
-	// With the namespace "git" the base64 is 232 characters. A 40-character
-	// namespace makes it exactly 280, four full lines; 41 spills onto a fifth.
-	for _, tt := range []struct{ name, namespace string }{
-		{"git", "git"},
-		{"file", "file"},
-		{"ends on a full line", strings.Repeat("n", 40)},
-		{"one past a full line", strings.Repeat("n", 41)},
+	// With an Ed25519 key and the namespace "git" the base64 is 232
+	// characters. A 40-character namespace makes it exactly 280, four full
+	// lines; 41 spills onto a fifth.
+	for _, tt := range []struct{ name, keyType, namespace string }{
+		{"git", "ed25519", "git"},
+		{"file", "ed25519", "file"},
+		{"ends on a full line", "ed25519", strings.Repeat("n", 40)},
+		{"one past a full line", "ed25519", strings.Repeat("n", 41)},
+		{"RSA", "rsa", "git"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			keyPath := newSSHKey(t, tt.keyType)
 			msgPath := filepath.Join(t.TempDir(), "message")
 			writeFile(t, msgPath, message)
 			cmd := exec.Command("ssh-keygen", "-Y", "sign", "-n", tt.namespace, "-f", keyPath, msgPath)
@@ -57,11 +49,12 @@ func TestArmorMatchesSSHKeygen(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			sig, err := signer.Sign(rand.Reader, signedData(tt.namespace, digest[:]))
+			client, pub := testKMS(t, keyPath)
+			sig, err := kmsSign(context.Background(), client, "test-key", pub, testData(tt.namespace, message))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := armor(signer.PublicKey(), tt.namespace, sig); !bytes.Equal(got, want) {
+			if got := armor(pub, tt.namespace, sig); !bytes.Equal(got, want) {
 				t.Errorf("armor differs from ssh-keygen\ngot:\n%s\nwant:\n%s", got, want)
 			}
 		})
