@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/aws/aws-sdk-go-v2/service/kms/types"
 	"golang.org/x/crypto/ssh"
@@ -81,8 +82,10 @@ func (l localKMS) Sign(_ context.Context, in *kms.SignInput, _ ...func(*kms.Opti
 	// An ML-DSA key also signs a μ, the hash it would make of a message.
 	mu := in.MessageType == types.MessageTypeExternalMu && in.SigningAlgorithm == types.SigningAlgorithmSpecMlDsaShake256
 	if in.SigningAlgorithm != l.keyType.algorithm || in.MessageType != types.MessageTypeRaw && !mu {
-		return nil, fmt.Errorf("local key signs %s messages with %s, not %s messages with %s",
-			types.MessageTypeRaw, l.keyType.algorithm, in.MessageType, in.SigningAlgorithm)
+		// KMS's error for an algorithm that doesn't suit the key.
+		return nil, &types.InvalidKeyUsageException{Message: aws.String(fmt.Sprintf(
+			"local key signs %s messages with %s, not %s messages with %s",
+			types.MessageTypeRaw, l.keyType.algorithm, in.MessageType, in.SigningAlgorithm))}
 	}
 	message, hash := in.Message, prehash[in.SigningAlgorithm]
 	if hash != 0 {

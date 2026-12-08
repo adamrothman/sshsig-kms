@@ -180,6 +180,13 @@ func kmsSignComposite(ctx context.Context, mldsaKey, classicalKey kmsKey, pub *c
 		}
 	})
 	wg.Wait()
+	// KMS refuses a key the algorithm doesn't suit, as it does both keys
+	// when they are each in the other's place.
+	var unsuited *types.InvalidKeyUsageException
+	if errors.As(mldsaErr, &unsuited) && errors.As(classicalErr, &unsuited) {
+		return nil, fmt.Errorf("neither KMS key in sshsig-kms.key can sign its half of a %s signature: "+
+			"if they are the wrong way round, put the ML-DSA key first, then the %s key", pub.Type(), pub.classical.Type())
+	}
 	if err := cmp.Or(mldsaErr, classicalErr); err != nil {
 		return nil, err
 	}

@@ -7,6 +7,7 @@ import (
 	"crypto/sha512"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,13 +21,14 @@ import (
 //
 //	SSHSIG_KMS_TEST_KEY=arn:aws:kms:… go test -tags integration -run '^TestKMS$' -v
 //
-// For a composite key, SSHSIG_KMS_TEST_KEY is its ML-DSA key and
-// SSHSIG_KMS_TEST_CLASSICAL_KEY its classical key.
+// SSHSIG_KMS_TEST_KEY is what sshsig-kms.key would be: for a composite
+// key, its ML-DSA key's ARN, a space, and its classical key's.
 func TestKMS(t *testing.T) {
-	keyID, classicalID := os.Getenv("SSHSIG_KMS_TEST_KEY"), os.Getenv("SSHSIG_KMS_TEST_CLASSICAL_KEY")
-	if keyID == "" {
+	keyIDs := strings.Fields(os.Getenv("SSHSIG_KMS_TEST_KEY"))
+	if len(keyIDs) == 0 {
 		t.Skip("set SSHSIG_KMS_TEST_KEY to the ARN of a KMS signing key")
 	}
+	keyID := keyIDs[0]
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
@@ -43,7 +45,8 @@ func TestKMS(t *testing.T) {
 	}
 	t.Logf("public key, loading credentials and connecting: %v", time.Since(start))
 	sign := func(data []byte) (*ssh.Signature, error) { return kmsSign(ctx, client, keyID, pub, data) }
-	if classicalID != "" {
+	if len(keyIDs) == 2 {
+		classicalID := keyIDs[1]
 		classicalClient, err := newKMS(ctx, classicalID, "")
 		if err != nil {
 			t.Fatal(err)

@@ -128,16 +128,12 @@ func TestReadPublicKeyRefuses(t *testing.T) {
 }
 
 // signFixture isolates git, sets sshsig-kms.key to keyID unless it's "",
-// and sshsig-kms.classicalKey too if keyID is a composite key, and writes
-// message to a file to sign, whose path it returns.
+// and writes message to a file to sign, whose path it returns.
 func signFixture(t *testing.T, keyID string, message []byte) string {
 	t.Helper()
 	isolateGit(t)
 	if keyID != "" {
 		runGit(t, ".", "config", "--global", "sshsig-kms.key", keyID)
-	}
-	if classical := classicalKey(keyID); classical != "" {
-		runGit(t, ".", "config", "--global", "sshsig-kms.classicalKey", classical)
 	}
 	file := filepath.Join(t.TempDir(), "payload")
 	writeFile(t, file, message)
@@ -149,7 +145,7 @@ func TestRunSign(t *testing.T) {
 		t.Run(keyType, func(t *testing.T) {
 			key := newSSHKey(t, keyType)
 			message := []byte("tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\nsigned\n")
-			file := signFixture(t, key, message)
+			file := signFixture(t, strings.Join(keyIDs(key), " "), message)
 
 			args := []string{"-Y", "sign", "-n", "git", "-f", key + ".pub", file}
 			if err := runSign(args, connectLocal, time.Minute); err != nil {
@@ -200,8 +196,10 @@ func TestRunSignFails(t *testing.T) {
 		{"key in git config is another key", other, key + ".pub", "KMS key " + other + " did not produce a signature for the key in user.signingkey"},
 		{"no key in git config", "", key + ".pub", "no KMS key configured: set sshsig-kms.key in git config"},
 		{"unsupported key type", key, skKey, "key type sk-ssh-ed25519@openssh.com is not supported"},
-		{"composite key with one key in git config", key, composite + ".pub", "user.signingkey is a ssh-mldsa44-ed25519 key, which two KMS keys sign for: " +
-			"set sshsig-kms.classicalKey to its ssh-ed25519 key, and sshsig-kms.key to its ML-DSA key"},
+		{"composite key with one key in git config", composite, composite + ".pub", "user.signingkey is a ssh-mldsa44-ed25519 key, which two KMS keys sign for: " +
+			"set sshsig-kms.key to its ML-DSA key's ARN, then its ssh-ed25519 key's"},
+		{"two keys in git config for one key", key + " " + other, key + ".pub", "sshsig-kms.key names 2 KMS keys, but user.signingkey is a ssh-ed25519 key, which one key signs for"},
+		{"composite key with its keys the wrong way round", composite + ".classical " + composite, composite + ".pub", "if they are the wrong way round, put the ML-DSA key first, then the ssh-ed25519 key"},
 		{"key file holds a private key", key, key, "holds no SSH public key"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

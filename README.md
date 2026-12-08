@@ -153,8 +153,8 @@ in your allowed-signers file, so that the commits it signed still verify.
 ### Composite keys
 
 A composite key is two KMS keys, and each signature one `Sign` call to
-each, made at once. Create both, giving the ML-DSA key first wherever the
-two are named together:
+each, made at once. Create both. Wherever the two are named together,
+they go in the order of the key type's name: the ML-DSA key first.
 
 ```sh
 aws kms create-key --key-spec ML_DSA_44 --key-usage SIGN_VERIFY \
@@ -166,9 +166,10 @@ sshsig-kms public-key <ML-DSA key ARN> <Ed25519 key ARN> > ~/.ssh/kms-signing.pu
 
 ```ini
 [sshsig-kms]
-	key = <ML-DSA key ARN>
-	classicalKey = <Ed25519 key ARN>
+	key = <ML-DSA key ARN> <Ed25519 key ARN>
 ```
+
+If the two are the wrong way round, signing fails and says so.
 
 The IAM policy must allow `kms:Sign` on both keys. For the ML-DSA key the
 `kms:MessageType` is `EXTERNAL_MU`, not `RAW`: a composite's ML-DSA
@@ -182,10 +183,9 @@ git's scoping: global or per repository, conditional includes, and
 `git -c`.
 
 - `sshsig-kms.key` (required): the KMS key's ARN, or an alias ARN. The
-  region comes from the ARN.
-- `sshsig-kms.classicalKey` (for a [composite key](#composite-keys)
-  only): the ARN of the key's classical half. `sshsig-kms.key` is then
-  its ML-DSA half.
+  region comes from the ARN. For a [composite key](#composite-keys), its
+  two keys' ARNs with a space between: the ML-DSA key's, then the
+  classical key's.
 - `sshsig-kms.profile` (optional): an AWS profile for `sshsig-kms` alone.
   Without it, credentials come from the AWS SDK's default chain
   (environment, shared config and SSO, instance metadata). Setting
@@ -276,8 +276,8 @@ To test against real KMS, with credentials from the environment:
 SSHSIG_KMS_TEST_KEY=arn:aws:kms:… go test -tags integration -run '^TestKMS$' -v
 ```
 
-For a composite key, that is its ML-DSA key, and
-`SSHSIG_KMS_TEST_CLASSICAL_KEY` its classical key.
+`SSHSIG_KMS_TEST_KEY` is what `sshsig-kms.key` would be, so for a
+composite key it is both ARNs, in quotes.
 
 The design is in [docs/design.md](docs/design.md).
 

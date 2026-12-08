@@ -35,7 +35,7 @@ var (
 // path; the public key is at that path plus ".pub". keyType is an
 // ssh-keygen -t type or "mldsa", then "-" and a size unless ssh-keygen's
 // default will do. Or it names a composite key, which is two private keys:
-// the ML-DSA key at the path, and the classical key at classicalKey's.
+// keyIDs gives the paths of both.
 func newSSHKey(t *testing.T, keyType string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "id_"+keyType)
@@ -59,13 +59,15 @@ func newSSHKey(t *testing.T, keyType string) string {
 	return path
 }
 
-// classicalKey returns the path of the classical private key of the
-// composite key newSSHKey made at path, or "" for any other key.
-func classicalKey(path string) string {
+// keyIDs returns what stands for KMS key ARNs for the key newSSHKey made at
+// path: the path or, for a composite key, the paths of its ML-DSA private
+// key and then its classical one. Joined by a space, they are the key's
+// sshsig-kms.key.
+func keyIDs(path string) []string {
 	if _, err := os.Stat(path + ".classical"); err != nil {
-		return ""
+		return []string{path}
 	}
-	return path + ".classical"
+	return []string{path, path + ".classical"}
 }
 
 // writeKey generates a key pair of one key, as newSSHKey describes, at

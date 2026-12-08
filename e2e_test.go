@@ -76,10 +76,7 @@ func TestGitSignsMLDSA(t *testing.T) {
 		t.Run(keyType, func(t *testing.T) {
 			key := newSSHKey(t, keyType)
 			repo := signingRepo(t, key)
-			runGit(t, repo, "config", "sshsig-kms.key", key)
-			if classical := classicalKey(key); classical != "" {
-				runGit(t, repo, "config", "sshsig-kms.classicalKey", classical)
-			}
+			runGit(t, repo, "config", "sshsig-kms.key", strings.Join(keyIDs(key), " "))
 			runGit(t, repo, "commit", "--allow-empty", "-S", "-m", "signed commit")
 
 			var payload, sig strings.Builder
@@ -176,11 +173,7 @@ func TestBinaryPublicKey(t *testing.T) {
 	for _, keyType := range []string{"ed25519", "mldsa44-ed25519"} {
 		t.Run(keyType, func(t *testing.T) {
 			key := newSSHKey(t, keyType)
-			args := []string{"public-key", key}
-			if classical := classicalKey(key); classical != "" {
-				args = append(args, classical)
-			}
-			out, err := exec.Command(testBinary(t), args...).Output()
+			out, err := exec.Command(testBinary(t), append([]string{"public-key"}, keyIDs(key)...)...).Output()
 			if err != nil {
 				t.Fatal(err)
 			}

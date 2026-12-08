@@ -110,8 +110,7 @@ runs):
 
 - `sshsig-kms.key` (required): the KMS key's ARN, or an alias ARN. The
   region comes from the ARN, so there's no region setting.
-- `sshsig-kms.classicalKey` (for a composite key only): the ARN of the
-  key's classical half, `sshsig-kms.key` being its ML-DSA half.
+  For a [composite key](#composite-ml-dsa-keys), its two keys' ARNs.
 - `sshsig-kms.profile` (optional): an AWS profile for `sshsig-kms`
   alone. Without it, credentials come from the AWS SDK's default chain
   (environment, shared config and SSO, IMDS). `AWS_PROFILE` would also
@@ -133,8 +132,7 @@ can use `credential_process = /bin/cat <file>`, with the file in the
 2. Read the public key from `<keyfile>` (the first line, in
    `authorized_keys` format; the comment is ignored). It must be one of
    the supported types.
-3. Read `sshsig-kms.key` and `sshsig-kms.profile`, and for a composite
-   key `sshsig-kms.classicalKey`.
+3. Read `sshsig-kms.key` and `sshsig-kms.profile`.
 4. Build the data to sign, as OpenSSH does ([PROTOCOL.sshsig](https://github.com/openssh/openssh-portable/blob/V_10_0_P1/PROTOCOL.sshsig)):
 
        "SSHSIG" ‖ string(namespace) ‖ string("") ‖ string("sha512") ‖ string(SHA-512(file))
@@ -216,7 +214,7 @@ Every failure exits with status 1 and one line on stderr, beginning
 - `sshsig-kms: no KMS key configured: set sshsig-kms.key in git config`
 - `sshsig-kms: key type sk-ssh-ed25519@openssh.com is not supported (ecdsa-sha2-nistp256, …, ssh-rsa)`
 - `sshsig-kms: KMS key arn:aws:kms:…:key/… did not produce a signature for the key in user.signingkey`
-- `sshsig-kms: user.signingkey is a ssh-mldsa44-ed25519 key, which two KMS keys sign for: set sshsig-kms.classicalKey to its ssh-ed25519 key, and sshsig-kms.key to its ML-DSA key`
+- `sshsig-kms: user.signingkey is a ssh-mldsa44-ed25519 key, which two KMS keys sign for: set sshsig-kms.key to its ML-DSA key's ARN, then its ssh-ed25519 key's`
 - AWS's own errors (expired credentials, access denied, a disabled key),
   passed through after the prefix.
 
@@ -399,13 +397,26 @@ The two `Sign` calls go out at once, so a composite signature takes no
 longer than any other. Each half is verified against its half of
 `user.signingkey` (step 7), and a failure names the KMS key at fault.
 
-In git config, `sshsig-kms.key` is the ML-DSA key and
-`sshsig-kms.classicalKey` the classical one. Two settings, rather than
-two values of one: git's `--get` gives a setting's last value, which is
-what lets a repository override global config, and that wouldn't hold
-for a pair. `sshsig-kms public-key <ML-DSA ARN> <classical ARN>` prints
-the composite public key. Each key has its own client, so the two can be
-in different regions, at the cost of resolving credentials twice.
+In git config, `sshsig-kms.key` holds both ARNs, with a space between:
+the ML-DSA key's and then the classical key's, the order of the key
+type's name. `sshsig-kms public-key` takes them the same way, and prints
+the composite public key.
+
+- **One setting, not two.** A repository that overrode one of a pair of
+  settings would inherit the other, and sign with keys that don't belong
+  together. One value is overridden whole. (Two values of one setting
+  wouldn't do either: `git config --get` gives the last, which is what
+  lets a repository override global config.)
+- **Nothing in the value says which key is which**, and finding out from
+  KMS would cost a call and a permission on every signature. Instead, a
+  mistake is caught: KMS refuses a signing algorithm that doesn't suit
+  the key (`InvalidKeyUsageException`), and when it refuses both keys,
+  as it does when they are each in the other's place, the error says to
+  put the ML-DSA key first. An alias ARN can carry the label, for anyone
+  who wants it in the value.
+
+Each key has its own client, so the two can be in different regions, at
+the cost of resolving credentials twice.
 
 `x/crypto/ssh` has neither key type, so `composite.go` implements
 `ssh.PublicKey` for them: parsing, encoding and verifying.
@@ -437,8 +448,8 @@ key:
 
     SSHSIG_KMS_TEST_KEY=arn:aws:kms:… go test -tags integration -run '^TestKMS$' -v
 
-and for a composite, with `SSHSIG_KMS_TEST_CLASSICAL_KEY` set to its
-classical key's ARN as well.
+`SSHSIG_KMS_TEST_KEY` is what `sshsig-kms.key` would be, so for a
+composite it is both keys' ARNs.
 
 ## Answered by the first run against real KMS
 

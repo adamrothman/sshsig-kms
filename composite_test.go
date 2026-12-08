@@ -18,7 +18,7 @@ func compositeTestKey(t *testing.T, keyType string) (mldsaKey, classical kmsKey,
 	t.Helper()
 	path := newSSHKey(t, keyType)
 	mldsaClient, _ := testKMS(t, path)
-	classicalClient, _ := testKMS(t, classicalKey(path))
+	classicalClient, _ := testKMS(t, keyIDs(path)[1])
 	key, err := readPublicKey(path + ".pub")
 	if err != nil {
 		t.Fatal(err)
@@ -149,6 +149,8 @@ func TestKMSSignCompositeRefuses(t *testing.T) {
 	mldsaKey, classical, pub := compositeTestKey(t, "mldsa44-ed25519")
 	otherMLDSA, otherClassical, _ := compositeTestKey(t, "mldsa44-ed25519")
 	failing := stubKMS{err: errors.New("AccessDeniedException: not allowed")}
+	p384Client, _ := testKMS(t, newSSHKey(t, "ecdsa-384"))
+	p384 := kmsKey{p384Client, "p384-key"}
 
 	const wrongKey = " did not produce a signature for the key in user.signingkey"
 	for _, tt := range []struct {
@@ -158,7 +160,9 @@ func TestKMSSignCompositeRefuses(t *testing.T) {
 	}{
 		{"another ML-DSA key", otherMLDSA, classical, "KMS key mldsa-key" + wrongKey},
 		{"another classical key", mldsaKey, otherClassical, "KMS key classical-key" + wrongKey},
-		{"the keys the wrong way round", classical, mldsaKey, "local key signs RAW messages with"},
+		{"the keys the wrong way round", classical, mldsaKey, "neither KMS key in sshsig-kms.key can sign its half of a ssh-mldsa44-ed25519 signature: " +
+			"if they are the wrong way round, put the ML-DSA key first, then the ssh-ed25519 key"},
+		{"a classical key of another type", mldsaKey, p384, "local key signs RAW messages with ECDSA_SHA_384, not RAW messages with ED25519_SHA_512"},
 		{"ML-DSA signature empty", kmsKey{stubKMS{}, "mldsa-key"}, classical, "KMS key mldsa-key" + wrongKey},
 		{"classical signature empty", mldsaKey, kmsKey{stubKMS{}, "classical-key"}, "KMS key classical-key returned a malformed signature"},
 		{"KMS error for the ML-DSA key", kmsKey{failing, "mldsa-key"}, classical, "AccessDeniedException: not allowed"},

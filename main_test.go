@@ -130,12 +130,8 @@ func TestRunPublicKey(t *testing.T) {
 	for _, keyType := range allKeys {
 		t.Run(keyType, func(t *testing.T) {
 			key := newSSHKey(t, keyType)
-			keyIDs := []string{key}
-			if classical := classicalKey(key); classical != "" {
-				keyIDs = append(keyIDs, classical)
-			}
 			var out bytes.Buffer
-			if err := runPublicKey(keyIDs, connectLocal, time.Minute, &out); err != nil {
+			if err := runPublicKey(keyIDs(key), connectLocal, time.Minute, &out); err != nil {
 				t.Fatal(err)
 			}
 			pub, err := os.ReadFile(key + ".pub") // "<type> <base64>[ test]\n"
