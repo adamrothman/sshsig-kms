@@ -432,19 +432,45 @@ changes before release, signatures made now would stop verifying.
 `sshsig-kms` follows OpenSSH's development branch as of commit
 `0b7ebf7749a6`.
 
-## Not yet run against real KMS
+## Answered by the second run against real KMS
 
-The key specs added on 2026-12-07 have signed only with local keys
-standing in for KMS. For ECDSA and RSA, AWS documents what `Sign`
-returns. For ML-DSA it's an inference, as Ed25519's format once was:
-`Sign` has no context parameter, and its documentation describes
-`EXTERNAL_MU` as "the 64-byte representative μ used in ML-DSA signing as
-defined in NIST FIPS 204 Section 6.2", which skips "the concatenated
-hashing of the public key hash and the message". So a raw message should
-be signed with an empty context, as the plain ML-DSA key types need, and
-a μ computed here should be signed as it stands, as the composites need.
-If KMS did otherwise, step 7 would refuse every signature. To check a
-key:
+On 2026-12-07, for the key types added that day, with `ML_DSA_87`,
+`ECC_NIST_P384`, `ECC_NIST_P521` and `RSA_4096` keys in us-west-2, from a
+Mac with OpenSSH 10.5p1 and credentials from an SSO profile:
+
+- **How KMS signs a raw message with an ML-DSA key:** with an empty
+  context, as the plain ML-DSA key types need. This was an inference
+  from `Sign` having no context parameter. `ssh-mldsa-87` signatures
+  passed step 7's check and `crypto/mldsa`.
+- **Whether KMS signs a μ computed here** (`MessageType: EXTERNAL_MU`),
+  as the composites need: it does. `ssh-mldsa87-p384` signatures, from
+  the `ML_DSA_87` and `ECC_NIST_P384` keys, passed both halves of step
+  7's check.
+- **ECDSA and RSA:** `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521` and
+  `rsa-sha2-512` signatures passed `ssh-keygen -Y verify`, and git
+  verified a real commit signed with the P-521 key.
+- **A composite's keys the wrong way round:** KMS refused both with
+  `InvalidKeyUsageException`, so the error said to put the ML-DSA key
+  first.
+- **Latency:** once connected, a median of 48–53 ms per signature for
+  every key type, the composite included, its two calls going out at
+  once. A whole `git commit -S` with the P-521 key took 0.83 s.
+
+Still to see:
+
+- **OpenSSH verifying a composite signature made here.** No released
+  OpenSSH has `ssh-mldsa87-p384`, and that Mac's 10.5 has only 10.4's
+  experimental `ssh-mldsa44-ed25519@openssh.com`. Until then the tests'
+  claim rests on `testdata/openssh`.
+- **`ssh-mldsa44-ed25519` against KMS.** It differs from the composite
+  that ran only in its Ed25519 half, which KMS signs as it did in the
+  first run.
+- **`ML_DSA_44`, `ML_DSA_65`, `RSA_2048` and `RSA_3072` keys**, which
+  sign with the same algorithms as the keys that ran.
+- **GitHub** showing a commit signed with a P-384, P-521 or RSA key from
+  KMS as Verified.
+
+To check a key:
 
     SSHSIG_KMS_TEST_KEY=arn:aws:kms:… go test -tags integration -run '^TestKMS$' -v
 
