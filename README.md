@@ -27,7 +27,7 @@ Download the binary for your platform from the
 and put it on your `PATH`:
 
 ```sh
-version=0.1.0
+version=0.2.0
 platform=linux_amd64   # or linux_arm64, darwin_amd64, darwin_arm64
 file=sshsig-kms_${version}_${platform}
 base=https://github.com/adamrothman/sshsig-kms/releases/download/v$version
