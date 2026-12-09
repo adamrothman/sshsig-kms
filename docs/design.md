@@ -1,6 +1,6 @@
 # sshsig-kms design
 
-Status: built, 2026-10-04; not yet released.
+Status: built, 2026-10-04; released since v0.1.0, 2026-10-05.
 
 `sshsig-kms` signs git commits and tags with an SSH key held in AWS KMS.
 git runs it as `gpg.ssh.program`, in place of `ssh-keygen`. The private
@@ -303,8 +303,7 @@ A `v*` tag builds the release:
   by this repository's workflow;
 - a GitHub release carrying them.
 
-Consumers pin a version and its checksum. Versions follow semver. The
-first tag, v0.1.0, waits for Adam's go-ahead.
+Consumers pin a version and its checksum. Versions follow semver.
 
 ## Repository
 
@@ -456,17 +455,25 @@ Mac with OpenSSH 10.5p1 and credentials from an SSO profile:
   every key type, the composite included, its two calls going out at
   once. A whole `git commit -S` with the P-521 key took 0.83 s.
 
+The next day, with `ML_DSA_44` and `ECC_NIST_EDWARDS25519` keys, and
+Homebrew's OpenSSH 10.6p2 in place of the Mac's own:
+
+- **OpenSSH verifying a composite signature made here:** it does.
+  `ssh-mldsa44-ed25519` signatures from the two KMS keys passed
+  `ssh-keygen -Y verify`, and `git verify-commit` reported a good
+  signature, by an `MLDSA44-ED25519` key, on a real commit signed with
+  them. That commit took 0.98 s to make. The Mac's OpenSSH 10.5p1
+  couldn't verify it: "unknown or unsupported key type".
+- **`ML_DSA_44` alone:** `ssh-mldsa-44` signatures passed, as
+  `ssh-mldsa-87` ones had.
+
 Still to see:
 
-- **OpenSSH verifying a composite signature made here.** No released
-  OpenSSH has `ssh-mldsa87-p384`, and that Mac's 10.5 has only 10.4's
-  experimental `ssh-mldsa44-ed25519@openssh.com`. Until then the tests'
-  claim rests on `testdata/openssh`.
-- **`ssh-mldsa44-ed25519` against KMS.** It differs from the composite
-  that ran only in its Ed25519 half, which KMS signs as it did in the
-  first run.
-- **`ML_DSA_44`, `ML_DSA_65`, `RSA_2048` and `RSA_3072` keys**, which
-  sign with the same algorithms as the keys that ran.
+- **OpenSSH verifying an `ssh-mldsa87-p384` signature made here.** No
+  released OpenSSH has the key type. Until one does, the tests' claim
+  rests on `testdata/openssh`.
+- **`ML_DSA_65`, `RSA_2048` and `RSA_3072` keys**, which sign with the
+  same algorithms as the keys that ran.
 - **GitHub** showing a commit signed with a P-384, P-521 or RSA key from
   KMS as Verified.
 
